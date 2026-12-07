@@ -29,19 +29,20 @@ flowchart LR
 
 ### VolStraddle — VR Compression Detection
 - **Volatility Ratio (VR) Compression**: Detects volatility compression when the short-term ATR to long-term ATR ratio drops below a threshold.
-- **Multi-Timeframe**: Evaluates 15m/1h/4h signals independently with higher-timeframe priority.
-- **D_mom8**: Enters directionally along 8-bar momentum when a compression signal fires.
-- **S_d8 Straddle**: Enters both directions simultaneously (Hedge Mode) when compression persists for a configured number of bars.
-- **Exits**: Stop-loss, safety-cap take-profit, trailing stop, and maximum holding duration.
+- **Multi-Timeframe**: Evaluates `15m`, `30m`, `1h`, and `4h` signals independently with higher-timeframe priority (`4h > 1h > 30m > 15m`).
+- **D_mom8 (`vr_directional`)**: Enters directionally along 8-bar momentum when a compression signal fires.
+- **Exits**: Stop-loss (`1.0%`), safety-cap take-profit (`20%`), trailing stop (`1.5%` activation / `0.5%` distance), and 48h maximum holding duration.
 - **No Lookahead**: References completed bars only, excluding the in-progress bar.
 
 ### MA Cluster Squeeze — 4h Moving Average Convergence Breakout
-- **MA Cluster Detection**: Captures breakouts after SMA(20/50/100/200) lines stay tightly converged for a minimum duration.
+- **MA Cluster Detection**: Captures breakouts after SMA(20/50/100/200) lines stay tightly converged for 6–24 4h bars.
 - **4h Exclusive**: Operates solely on the higher timeframe with minimal overlap against VR signals.
-- **Direction & Filters**: Enters in the momentum direction breaking out of the cluster, filtering out stale clusters and weak momentum signals.
+- **Direction & Filters**: Enters in the momentum direction breaking out of the cluster, filtering out stale clusters, weak momentum signals, and BTC 4h MA50 downtrends for LONGs.
 
-### Legacy Strategy (Non-Production)
-- **Rubber Band Scalper**: ATR-adaptive mean reversion with volume climax filter (`quantbox/strategy/rubberband/`).
+### Optional & Legacy Strategies
+- **Donchian (`DC_vol50`, disabled by default)**: 4h 50-bar channel breakout with 2.5× volume spike confirmation (`donchian_enabled=False`).
+- **S_d8 Straddle (`vr_straddle`, disabled)**: Historical dual-leg straddle mode is disabled in production; legacy aliases resolve to `vr_directional` in `core/strategy_names.py`.
+- **Rubber Band Scalper (non-production)**: ATR-adaptive mean reversion with volume climax filter (`quantbox/strategy/rubberband/`).
 
 </details>
 
