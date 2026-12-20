@@ -235,3 +235,9 @@ Claude Code reads these automatically when triggered by keyword matching, or ref
 - quantbox-hedge-mode
 
 Add Phase 2 skills when: (a) agent misses guidance in that domain, AND (b) existing CLAUDE.md + SKILL.md coverage is demonstrably insufficient.
+
+## Branches (git flow)
+
+- Work PRs (`feat/`, `fix/`, `docs/`, `chore/`) target `develop` and squash-merge.
+- `main` takes only `release/x.y.z` (merge commit, then tag `vx.y.z`) and `hotfix/` (then merge `main` back into `develop`).
+- Both branches are protected by rulesets ("main via PR", "develop via PR"), with strict status checks; direct pushes are rejected.
