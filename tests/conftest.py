@@ -30,6 +30,13 @@ Avoid reimplementing scalper setup in every test file — use these fixtures ins
   L455-633 : rubberband bracket             ← rb_scalper reaches this
 """
 
+import os as _os
+
+# 테스트는 실제 비밀값 없이 돈다: 환경변수가 없으면 더미 값을 넣는다(CI 와 동일).
+_os.environ.setdefault("BINANCE_API_KEY", "ci_placeholder")
+_os.environ.setdefault("BINANCE_API_SECRET", "ci_placeholder")
+
+
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -81,18 +88,28 @@ def _clear_settings_cache():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_live_pause_env(monkeypatch):
-    """Strip live-operational `.env` overrides that break default-config tests.
+def _isolate_vol_straddle_env_file(monkeypatch):
+    """VolStraddleConfig 가 저장소 루트의 운영 .env 를 읽지 않게 한다.
 
-    Tests should validate config.py defaults unless they explicitly override.
-    Live-only pause flags (e.g. VS_MIN_CONVICTION_SCORE=5 used to disable D_mom8
-    entries in production) would otherwise leak into test fixtures that
-    instantiate `VolStraddleConfig()` without arguments.
-
-    Pydantic-settings precedence: os.environ overrides .env file. Setting the
-    env var to '0' (config.py default) via monkeypatch neutralizes the .env
-    entry for the test process only.
+    두 경로로 새어 들어왔다 — trader .env 의 VS_MIN_CONVICTION_SCORE=5 가 신호를 걸러
+    vol_straddle 테스트 4개가 그 호스트에서만 실패했다(2026-09-16).
+      1. VolStraddleConfig 의 env_file=".env"
+      2. quantbox.scalper 가 import 시점에 load_dotenv() 로 .env 전체를 os.environ 에 넣는다
+         (_isolate_state_file 이 scalper 를 import 하므로 세션 내내 남는다)
+    테스트가 monkeypatch.setenv 로 넣는 VS_* 는 이 fixture 뒤에 적용되므로 그대로 동작한다.
     """
+    import os
+
+    import dotenv
+    import quantbox.scalper  # noqa: F401 — load_dotenv() 를 먼저 일으킨 뒤 지운다
+    from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+
+    monkeypatch.setitem(VolStraddleConfig.model_config, "env_file", None)
+    monkeypatch.setattr(dotenv, "dotenv_values", lambda *a, **k: {})
+    for key in [k for k in os.environ if k.startswith("VS_") or k == "RB_SYMBOL_WHITELIST"]:
+        monkeypatch.delenv(key)
+    # Pin live-pause and sizing/DD policy inputs to the values the tests were written
+    # against (ported from develop's _isolate_live_pause_env, applied after the strip above).
     # D_mom8 pause flag (Pause for Repair, 2026-04-17) — neutralize in tests.
     monkeypatch.setenv("VS_MIN_CONVICTION_SCORE", "0")
     # Sizing/DD tests pin to original policy inputs (risk=1%, DD bands 1.5/3/5%,
