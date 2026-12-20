@@ -21,6 +21,7 @@ import numpy as np
 from quantbox.core.strategy_names import DONCHIAN, MA_CLUSTER, VR_DIRECTIONAL
 from quantbox.core.types import build_trade_record, to_api_symbol
 from quantbox.core.terminal_ui import format_entry, format_exit
+from quantbox.execution.sizing import risk_based_leverage
 from quantbox.utils.diagnostics import _diag_logger
 
 logger = logging.getLogger("Scalper")
@@ -108,15 +109,14 @@ class PositionMixin:
         # ── Risk-based leverage: 1 SL hit = risk_per_trade % of balance ──
         # per_slot_capital × leverage × SL = balance × risk_per_trade
         # ∴ leverage = risk_per_trade × max_concurrent / SL
-        leverage = vs.risk_per_trade * vs.max_concurrent / sl_pct
-        leverage = max(1.0, min(vs.max_leverage, leverage))
+        leverage = risk_based_leverage(sl_pct, vs)
         notional = per_slot_capital * leverage
         logger.info(
             f"[{symbol}] {strategy_type}: risk-based leverage={leverage:.1f}x "
             f"(risk={vs.risk_per_trade * 100:.0f}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
         )
 
-        # ── R34 CW-Tier Conviction Sizing (VR only, not MA Cluster) ──
+        # ── R34 CW-Tier Conviction Sizing (VR only) ──
         conviction_score = sig_meta.get("conviction_score", 0)
         if vs.cw_enabled and vs.cw_multipliers and strategy_type == VR_DIRECTIONAL:
             idx = min(conviction_score, len(vs.cw_multipliers) - 1)
@@ -127,6 +127,13 @@ class PositionMixin:
                 f"{cw_mult:.1f}x → notional=${notional:.2f} "
                 f"({sig_meta.get('conviction_cond', {})})"
             )
+
+        # ── r115 MA Cluster CW Conviction Sizing ──
+        if strategy_type == MA_CLUSTER and vs.ma_cluster_cw_enabled and vs.ma_cluster_cw_multipliers:
+            cw_score = sig_meta.get("ma_cluster_cw_score", 0)
+            cw_mult = sig_meta.get("ma_cluster_cw_mult", 1.0)
+            notional *= cw_mult
+            logger.info(f"[{symbol}] MA_CLUSTER CW: score={cw_score}/3 → {cw_mult:.2f}x → notional=${notional:.2f}")
 
         # ── Cap notional at Binance's max allowable for this symbol/leverage ──
         # Prevents -2027 "Exceeded the maximum allowable position" errors.
@@ -362,7 +369,7 @@ class PositionMixin:
         # not by Binance ignoring activationPrice. Fixed by widening to 0.5%.
         trail_order_id: str | None = None
         tp_order_id: str | None = None
-        if self.vs_config.trail_server_native:
+        if self.vs_config.trail_server_native and self.vs_config.is_trail_enabled(strategy_type):
             cr, ap, cs = self._get_trail_params(strategy_type, signal, fill_price)
             trail_order_id = self._place_trail_regular(
                 symbol=symbol,
@@ -1084,8 +1091,14 @@ class PositionMixin:
                         position_side=pos.get("position_side"),
                     )
             # Re-place trail if it was cancelled before the failed close
-            if trail_oid and self.vs_config.trail_server_native and not self.paper_mode:
-                strategy_type = pos.get("strategy_type", VR_DIRECTIONAL)
+            _st_trail = pos.get("strategy_type", VR_DIRECTIONAL)
+            if (
+                trail_oid
+                and self.vs_config.trail_server_native
+                and self.vs_config.is_trail_enabled(_st_trail)
+                and not self.paper_mode
+            ):
+                strategy_type = _st_trail
                 cr, ap, cs = self._get_trail_params(strategy_type, pos["signal"], pos["entry_price"])
                 new_trail_oid = self._place_trail_regular(
                     symbol=api_symbol,

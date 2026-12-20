@@ -28,6 +28,11 @@ import numpy as np
 
 from quantbox.core.strategy_names import DONCHIAN, MA_CLUSTER, VR_DIRECTIONAL
 from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+from quantbox.strategy.vol_straddle.conviction import (
+    ma_cluster_cw_multiplier,
+    ma_cluster_cw_score,
+    ma_cluster_spread_pct,
+)
 from quantbox.strategy.vol_straddle.signals import (
     check_donchian_breakout,
     check_ma_cluster,
@@ -226,6 +231,7 @@ class VolStraddleStrategy:
                     data_4h["high"],
                     data_4h["low"],
                     symbol,
+                    volume_4h=data_4h.get("volume"),
                 )
                 if sig_ma != 0:
                     self._last_signal_source[symbol] = MA_CLUSTER
@@ -287,6 +293,11 @@ class VolStraddleStrategy:
 
         # Only check the LAST bar (current bar close)
         if sig[-1] != 1:
+            return 0
+
+        # ── r116b: Symbol blacklist gate (post-signal, pre-sizing) ──
+        if cfg.d_symbol_blacklist and symbol in cfg.d_symbol_blacklist:
+            logger.info(f"[{symbol}] D_mom8 BLOCKED: symbol in d_symbol_blacklist (size={len(cfg.d_symbol_blacklist)})")
             return 0
 
         # Direction from momentum
@@ -359,6 +370,7 @@ class VolStraddleStrategy:
         high_4h: np.ndarray,
         low_4h: np.ndarray,
         symbol: str,
+        volume_4h: np.ndarray | None = None,
     ) -> int:
         """Check MA cluster squeeze signal on 4h data.
 
@@ -427,7 +439,7 @@ class VolStraddleStrategy:
         ma_vals = [float(sma20[idx]), float(sma50[idx]), float(sma100[idx]), float(sma200[idx])]
         ma_max = max(ma_vals)
         ma_min = min(ma_vals)
-        spread = (ma_max - ma_min) / close_4h[idx] * 100 if close_4h[idx] > 0 else 0.0
+        spread = ma_cluster_spread_pct(float(close_4h[idx]), ma_vals[0], ma_vals[1], ma_vals[2], ma_vals[3])
         mom_val = float(mom[-1]) if len(mom) > 0 and not np.isnan(mom[-1]) else 0.0
         dur = int(duration_out[0])
 
@@ -491,6 +503,10 @@ class VolStraddleStrategy:
                     )
 
         if sig != 0:
+            # r115: CW conviction score (0-3) — 백테스트와 공유하는 단일 소스.
+            cw_score = ma_cluster_cw_score(spread, mom_val, volume_4h, cfg)
+            cw_mult = ma_cluster_cw_multiplier(cw_score, cfg)
+
             self._last_signal_meta[symbol] = {
                 "tf": "4h",
                 "sl": cfg.ma_cluster_sl,
@@ -502,12 +518,14 @@ class VolStraddleStrategy:
                 "ma_cluster_spread": spread,
                 "ma_cluster_duration": dur,
                 "leverage_override": cfg.ma_cluster_leverage,
+                "ma_cluster_cw_score": cw_score,
+                "ma_cluster_cw_mult": cw_mult,
             }
             logger.info(
                 f"[{symbol}] MA_CLUSTER signal "
                 f"TF=4h {'LONG' if sig == 1 else 'SHORT'} "
                 f"spread={spread:.2f}% duration={dur} "
-                f"mom={mom_val:.6f} "
+                f"mom={mom_val:.6f} CW={cw_score}/3 ({cw_mult:.2f}x) "
                 f"SL={cfg.ma_cluster_sl * 100:.0f}% TP={cfg.ma_cluster_tp * 100:.0f}% "
                 f"leverage={cfg.ma_cluster_leverage:.0f}x"
             )
@@ -641,6 +659,12 @@ class VolStraddleStrategy:
         """
         cfg = self.config
         score = 0
+        # Conviction score dict — E2, C2, B3, A3 (0-4 in schema).
+        # NOTE (US-URGENT-6, 2026-04-17): b3_confluence is PERMANENTLY reserved
+        # and never set to True below. Max achievable score in production is 3.
+        # Displays elsewhere (positions.py:126,341,534; strategy.py:355) still
+        # show `/4` — this is schema-accurate but can mislead operators about
+        # headroom. See config.py min_conviction_score docstring for details.
         conditions: dict[str, bool] = {
             "e2_sma": False,
             "c2_btc": False,
