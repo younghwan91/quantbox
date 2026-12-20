@@ -181,11 +181,15 @@ class RubberBandScalper(
         # Execution engine
         self._chaser = LimitOrderChaser(
             client=self.client,
+            # Rule #6: 값은 전부 config에서 읽는다. 하드코딩 시절 initial_offset_ticks가
+            # 아예 전달되지 않아 dataclass 기본값 0으로 돌았고, config가 의도한
+            # "첫 주문 1틱 유리하게"(=1)는 프로덕션에서 한 번도 실행된 적이 없다.
             config=ChaseConfig(
-                max_chase_ticks=10,
-                chase_interval_seconds=1.0,
-                timeout_seconds=30.0,
-                fallback_to_market=True,
+                max_chase_ticks=self.vs_config.max_chase_ticks,
+                chase_interval_seconds=self.vs_config.chase_interval_seconds,
+                timeout_seconds=self.vs_config.timeout_seconds,
+                fallback_to_market=self.vs_config.fallback_to_market,
+                initial_offset_ticks=self.vs_config.initial_offset_ticks,
             ),
             paper_mode=self.paper_mode,
         )
@@ -859,7 +863,7 @@ class RubberBandScalper(
                         pos_side = pos.get("position_side")
                         notional = pos.get("notional", 0.0)
                         qty = notional / entry_price if entry_price > 0 else 0.0
-                        if qty > 0:
+                        if qty > 0 and self.vs_config.is_trail_enabled(strategy_type):
                             cr, _, cs = self._get_trail_params(strategy_type, signal, entry_price)
                             trail_id = self._place_trail_regular(
                                 symbol=api_sym,
@@ -1737,13 +1741,15 @@ class RubberBandScalper(
                 logger.warning(
                     f"[{check_key}] STARTUP CROSSCHECK: Untracked position on exchange! "
                     f"notional=${notional:.2f} uPnL={upnl:+.2f} — "
-                    f"No SL/TP. Will be auto-closed in first reconciliation cycle."
+                    f"No SL/TP. Alert-only — use !adopt or !close-orphan via Discord."
                 )
                 self.discord.send(
                     content=(
                         f"⚠️ **Startup: Untracked position [{check_key}]** — "
                         f"notional=${notional:.2f} uPnL={upnl:+.2f}. "
-                        f"No SL/TP protection. Auto-close pending (next reconciliation cycle)."
+                        f"No SL/TP protection. **Alert-only**: "
+                        f"use `!adopt {check_key}` to take over with brackets, "
+                        f"or `!close-orphan {check_key}` to close at market."
                     )
                 )
 

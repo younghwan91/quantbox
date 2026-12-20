@@ -27,9 +27,15 @@ it very easy to produce slightly different numbers.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
 import numpy as np
 import numba
 from concurrent.futures import ThreadPoolExecutor
+
+if TYPE_CHECKING:
+    from quantbox.strategy.vol_straddle.config import VolStraddleConfig
 
 from quantbox.strategy.vol_straddle.signals import (
     gen_vr_signal,
@@ -175,10 +181,42 @@ _LOW_LIQ_SYMS: frozenset[str] = frozenset(
     }
 )
 
-# Everything else (mid-tier alts) falls into medium liquidity: 0.12%.
-_COST_HIGH_LIQ: float = 0.0008  # 0.08% round-trip (current flat default)
-_COST_MED_LIQ: float = 0.0012  # 0.12% round-trip
-_COST_LOW_LIQ: float = 0.0016  # 0.16% round-trip (thin markets)
+# Everything else (mid-tier alts) falls into medium liquidity.
+#
+# 티어는 flat 비용에 대한 **배수**로 정의한다. 2026-08-12까지는 0.0008/0.0012/0.0016으로
+# 절대값이 박혀 있었는데, 그 0.0008은 당시 `round_trip_cost`와 같은 값이었다. 수수료 실측
+# 정정으로 flat이 0.00126이 되자 HIGH 티어만 옛 값에 남아 조용히 어긋났다.
+# 비율(1 : 1.5 : 2)은 원래 의도 그대로 보존하고, 기준만 config에서 끌어온다.
+_TIER_MULT_HIGH: float = 1.0  # ≥$500M/day — fills near mid
+_TIER_MULT_MED: float = 1.5  # $50-500M/day — some spread widening
+_TIER_MULT_LOW: float = 2.0  # <$50M/day — thin markets
+
+
+def _flat_cost() -> float:
+    """현재 flat 왕복 비용. 티어의 기준선."""
+    try:
+        from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+
+        return VolStraddleConfig().round_trip_cost
+    except Exception:
+        return 0.00126
+
+
+# G4: 티어 값은 **함수로** 노출한다. 모듈 전역 상수로 두면 import 시점에 굳어
+# 이후의 설정 변경을 무시한다 — 이 파일이 방금 겪은 버그가 정확히 그것이다.
+def cost_high_liq() -> float:
+    """고유동 티어 왕복 비용 (= flat 기준선)."""
+    return _flat_cost() * _TIER_MULT_HIGH
+
+
+def cost_med_liq() -> float:
+    """중유동 티어 왕복 비용."""
+    return _flat_cost() * _TIER_MULT_MED
+
+
+def cost_low_liq() -> float:
+    """저유동 티어 왕복 비용."""
+    return _flat_cost() * _TIER_MULT_LOW
 
 
 def get_symbol_slippage(symbol: str, conservative: bool = False) -> float:
@@ -196,12 +234,13 @@ def get_symbol_slippage(symbol: str, conservative: bool = False) -> float:
     Returns:
         Round-trip cost fraction (e.g. 0.0008 = 0.08%).
     """
+    base = _flat_cost()
     if symbol in _HIGH_LIQ_SYMS:
-        cost = _COST_HIGH_LIQ
+        cost = base * _TIER_MULT_HIGH
     elif symbol in _LOW_LIQ_SYMS:
-        cost = _COST_LOW_LIQ
+        cost = base * _TIER_MULT_LOW
     else:
-        cost = _COST_MED_LIQ
+        cost = base * _TIER_MULT_MED
     if conservative:
         cost *= 1.5
     return cost
@@ -292,9 +331,9 @@ def sim_directional_trades(
     """
     n = len(close)
     cap = n // 2 + 1
-    pnl = np.empty(cap, dtype=np.float64)
-    ent = np.empty(cap, dtype=np.int64)
-    ext = np.empty(cap, dtype=np.int64)
+    pnl: np.ndarray = np.empty(cap, dtype=np.float64)
+    ent: np.ndarray = np.empty(cap, dtype=np.int64)
+    ext: np.ndarray = np.empty(cap, dtype=np.int64)
     cnt = 0
     i = 0
     while i < n - 1:
@@ -347,7 +386,6 @@ def sim_directional_trades(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-@numba.jit(nopython=True, cache=True)
 def sim_directional_trailing(
     close: np.ndarray,
     high: np.ndarray,
@@ -371,100 +409,31 @@ def sim_directional_trailing(
         trail_activate: e.g. 0.02 means trailing activates after +2% gain
         trail_distance: e.g. 0.01 means trail 1% below peak
     """
-    n = len(close)
-    cap = n // 2 + 1
-    pnl = np.empty(cap, dtype=np.float64)
-    ent = np.empty(cap, dtype=np.int64)
-    ext = np.empty(cap, dtype=np.int64)
-    cnt = 0
-    i = 0
-    while i < n - 1:
-        if sig[i] == 0 or dire[i] == 0:
-            i += 1
-            continue
-        entry = close[i]
-        if entry <= 0:
-            i += 1
-            continue
-        d = dire[i]
-        end = min(i + 1 + max_hold, n)
-        eb = end - 1
-        trade_pnl = 0.0
-        trailing_active = False
-        peak_gain = 0.0
+    # 위임: 공용 엔진 sim_core 가 유일 구현이다 (중복 sim 제거).
+    # 기존 백테스트 숫자 불변은 tests/test_golden_trades.py 가 실데이터로 지킨다.
+    from quantbox.backtest.sim_core import directional_conditions, sim_drive
 
-        for j in range(i + 1, end):
-            if d == 1:
-                # Update peak gain from intra-bar high
-                cur_gain = (high[j] - entry) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # Trail level is always above SL once active (tighter stop).
-                    # On exchange, tighter stop fires first → check trail first.
-                    # G5 parity fix: previous code checked SL first even when
-                    # trail was active, exiting at -sl when exchange would exit
-                    # at the trail level (much better PnL).
-                    trail_level = entry * (1.0 + peak_gain - trail_distance)
-                    if low[j] <= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    # No trail active — SL only
-                    if low[j] <= entry * (1.0 - sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if high[j] >= entry * (1.0 + tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-            else:
-                # SHORT
-                cur_gain = (entry - low[j]) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # Trail level is always tighter than SL once active.
-                    # G5 parity fix: check trail first (exchange fires tighter stop).
-                    trail_level = entry * (1.0 - peak_gain + trail_distance)
-                    if high[j] >= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    if high[j] >= entry * (1.0 + sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if low[j] <= entry * (1.0 - tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-        else:
-            if d == 1:
-                trade_pnl = (close[eb] - entry) / entry
-            else:
-                trade_pnl = (entry - close[eb]) / entry
-
-        if cnt < cap:
-            pnl[cnt] = trade_pnl - cost
-            ent[cnt] = i
-            ext[cnt] = eb
-            cnt += 1
-        i = eb + 1
-    return pnl[:cnt], ent[:cnt], ext[:cnt]
+    bar_kind, entry_ok, direction = directional_conditions(close, sig, dire)
+    pnl, ent, ext, _dirs, _rsn = sim_drive(
+        close,
+        high,
+        low,
+        bar_kind,
+        entry_ok,
+        direction,
+        1,
+        0,  # min_duration=1, max_duration=off (게이팅은 entry_ok가 전담)
+        sl,
+        tp,
+        trail_activate,
+        trail_distance,
+        max_hold,
+        cost,
+        0,  # warmup=0 (이 함수는 warmup 인자가 없다)
+        2,
+        0,  # cap_divisor=2 (n//2+1), cooldown=off
+    )
+    return pnl, ent, ext
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -669,42 +638,74 @@ def collect_trades(
                     all_trades.append((sym, entry_15m, exit_15m, pnl_val))
                     accepted.append((entry_15m, exit_15m))
 
-    # ── G3 parity fix: deduct funding costs ────────────────────────────────
-    # Binance charges funding every 8h on open positions. At 30x leverage
-    # this is a material drag (0.9-5.4% of notional over 48h holds).
-    # Deduction is post-hoc on collected trades (no Numba signature change).
-    # funding_rate_8h: cost per 8h as fraction of notional (e.g. 0.0001 = 0.01%)
-    if "funding_rate_8h" in cfg:
-        _funding_8h = cfg["funding_rate_8h"]
-    else:
-        try:
-            from quantbox.strategy.vol_straddle.config import VolStraddleConfig as _VSCfg2
-
-            _funding_8h = _VSCfg2().default_funding_rate_8h
-        except Exception:
-            _funding_8h = 0.0001  # conservative default
-
-    if _funding_8h > 0:
-        _BARS_PER_8H_15M = 32  # 8h × 4 bars/h = 32 bars at 15m
-        adjusted: list[tuple[str, int, int, float]] = []
-        for sym, entry_b, exit_b, pnl_val in all_trades:
-            bars_held = exit_b - entry_b
-            funding_drag = _funding_8h * (bars_held / _BARS_PER_8H_15M)
-            adjusted.append((sym, entry_b, exit_b, pnl_val - funding_drag))
-        all_trades = adjusted
+    all_trades = apply_funding_drag(all_trades, cfg.get("funding_rate_8h"))
 
     return all_trades
+
+
+#: 15m 봉 기준 8시간 (펀딩 주기).
+BARS_PER_8H_15M = 32
+
+
+def apply_funding_drag(
+    trades: list[tuple[str, int, int, float]],
+    funding_rate_8h: float | None = None,
+) -> list[tuple[str, int, int, float]]:
+    """보유 기간에 비례한 펀딩비를 트레이드 손익에서 뺀다 (G3 파리티).
+
+    Binance는 8시간마다 명목가 기준으로 펀딩을 청구한다. 30배 명목가에서는
+    무시할 수 없는 드래그이고(48h 보유 시 명목가의 0.9~5.4%), **보유가 길수록
+    커지므로 장기 보유 설계를 평가할 때 특히 중요하다.**
+
+    sim의 손익은 가격 변동률이고 펀딩도 명목가 대비 비율이므로 단위가 같다 —
+    그대로 빼면 된다.
+
+    Args:
+        trades: ``[(symbol, entry_bar_15m, exit_bar_15m, pnl)]``.
+        funding_rate_8h: 8시간당 명목가 대비 비율. None이면 config의
+            ``default_funding_rate_8h``를 읽는다. 0 이하면 아무것도 하지 않는다.
+
+    Returns:
+        펀딩을 차감한 트레이드 리스트. 입력은 변경하지 않는다.
+    """
+    if funding_rate_8h is None:
+        try:
+            from quantbox.strategy.vol_straddle.config import VolStraddleConfig as _C
+
+            funding_rate_8h = _C().default_funding_rate_8h
+        except Exception:
+            funding_rate_8h = 0.0001  # conservative default
+
+    if not funding_rate_8h or funding_rate_8h <= 0:
+        return trades
+
+    from quantbox.backtest.funding import funding_cost
+
+    # 심볼별 실측 정산 이력이 있으면 그것을 쓴다 — 상수 8h 가정은 4h 주기 심볼에서
+    # 펀딩을 절반만 계산하고(2024년 이후 도입), 심볼별 수준 차이도 놓친다.
+    return [(sym, eb, xb, pnl - funding_cost(sym, xb - eb, funding_rate_8h)) for sym, eb, xb, pnl in trades]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Portfolio Simulation — Slot Allocation
 # ══════════════════════════════════════════════════════════════════════════════
 
+#: 15m 봉 기준 하루치 봉 수 (일손실 차단기의 하루 경계).
+BARS_PER_DAY_15M = 96
+
 
 def portfolio_sim(
     all_trades: list[tuple[str, int, int, float]],
     max_concurrent: int,
     straddle_syms: frozenset[str] | None = None,
+    *,
+    directions: Sequence[int] | None = None,
+    btc_close: np.ndarray | None = None,
+    cfg: "VolStraddleConfig | None" = None,
+    dir_diversity: bool = False,
+    btc_gate: bool = False,
+    daily_loss: bool = False,
+    sl_pct: float | None = None,
 ) -> np.ndarray:
     """Filter trades by max concurrent positions, no same-symbol overlap.
 
@@ -720,30 +721,33 @@ def portfolio_sim(
     Returns:
         1-D array of accepted trade PnLs (in chronological order).
     """
-    trades = sorted(all_trades, key=lambda x: x[1])
-    accepted_pnl: list[float] = []
-    active: list[tuple[str, int]] = []  # (symbol, exit_bar)
-
-    for sym, entry, exit_b, pnl_val in trades:
-        # Expire finished trades
-        active = [(s, e) for s, e in active if e > entry]
-        # Same-symbol block
-        sym_active = any(s == sym for s, _ in active)
-        if sym_active:
-            continue
-        # Slot limit
-        if len(active) + 1 > max_concurrent:
-            continue
-        active.append((sym, exit_b))
-        accepted_pnl.append(pnl_val)
-
-    return np.array(accepted_pnl) if accepted_pnl else np.empty(0)
+    pnl, _ = portfolio_sim_with_details(
+        all_trades,
+        max_concurrent,
+        straddle_syms,
+        directions=directions,
+        btc_close=btc_close,
+        cfg=cfg,
+        dir_diversity=dir_diversity,
+        btc_gate=btc_gate,
+        daily_loss=daily_loss,
+        sl_pct=sl_pct,
+    )
+    return pnl
 
 
 def portfolio_sim_with_details(
     all_trades: list[tuple[str, int, int, float]],
     max_concurrent: int,
     straddle_syms: frozenset[str] | None = None,
+    *,
+    directions: Sequence[int] | None = None,
+    btc_close: np.ndarray | None = None,
+    cfg: "VolStraddleConfig | None" = None,
+    dir_diversity: bool = False,
+    btc_gate: bool = False,
+    daily_loss: bool = False,
+    sl_pct: float | None = None,
 ) -> tuple[np.ndarray, list[tuple[str, int, int, float]]]:
     """Portfolio sim that also returns accepted trades with metadata.
 
@@ -759,19 +763,88 @@ def portfolio_sim_with_details(
     Returns:
         (pnl_array, accepted_trades_list).
     """
-    trades = sorted(all_trades, key=lambda x: x[1])
-    accepted: list[tuple[str, int, int, float]] = []
-    active: list[tuple[str, int]] = []
+    if dir_diversity and directions is None:
+        raise ValueError("dir_diversity=True requires `directions` (one +1/-1 per trade)")
+    if btc_gate and (directions is None or btc_close is None):
+        raise ValueError("btc_gate=True requires `directions` and `btc_close`")
+    if daily_loss and sl_pct is None:
+        # 자기자본 환산 없이는 라이브 한도와 비교할 수 없다. `pnl / max_concurrent` 는
+        # 레버리지를 빼먹어 SL 1회를 30배 과소평가했다 — 그래서 한 건도 막지 못했다.
+        raise ValueError("daily_loss=True requires `sl_pct` (전략 손절 폭 — 자기자본 환산에 쓴다)")
 
-    for sym, entry, exit_b, pnl_val in trades:
-        active = [(s, e) for s, e in active if e > entry]
-        sym_active = any(s == sym for s, _ in active)
-        if sym_active:
+    if cfg is not None:
+        _cfg = cfg
+    else:
+        from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+
+        _cfg = VolStraddleConfig()
+    _dirs = list(directions) if directions is not None else [0] * len(all_trades)
+    if len(_dirs) != len(all_trades):
+        raise ValueError(f"directions length {len(_dirs)} != trades {len(all_trades)}")
+
+    # 정렬은 방향과 함께 — 인덱스가 어긋나면 필터가 조용히 엉뚱한 방향을 본다.
+    order = sorted(range(len(all_trades)), key=lambda i: all_trades[i][1])
+    accepted: list[tuple[str, int, int, float]] = []
+    active: list[tuple[str, int, int]] = []  # (symbol, exit_bar, direction)
+
+    # 실현 이벤트 (청산봉, 자기자본 대비 손익) — 차단기는 **이미 청산된** 손익만 본다.
+    realized: list[tuple[int, float]] = []
+
+    # 필터 판정은 라이브 RiskGuard가 한다 — 백테스트는 사본을 두지 않는다.
+    from quantbox.execution.risk_guard import RiskGuard
+    from quantbox.execution.sizing import equity_fraction_per_trade
+
+    _guard = RiskGuard(_cfg)
+    # 라이브 사이징으로 환산 — 백테스트 pnl은 가격 변동률이고 한도는 자기자본 기준이다.
+    _eq_scale = equity_fraction_per_trade(sl_pct, _cfg) if sl_pct is not None else 0.0
+    #: 차단이 발동한 날 (라이브는 자정까지 고정). -1 = 미발동.
+    _blocked_day = -1
+
+    for i in order:
+        sym, entry, exit_b, pnl_val = all_trades[i]
+        d = _dirs[i]
+
+        # 만료 정리 — 이 시점 이전에 끝난 트레이드는 슬롯을 비운다.
+        active = [a for a in active if a[1] > entry]
+
+        # 일손실 차단기(G7): 이 진입 시점까지 **청산 완료된** 당일 손익만 센다.
+        # (진입 순서로 순회하므로, 아직 안 끝난 트레이드의 손실을 미리 반영하면
+        #  라이브가 허용했을 진입을 부당하게 막게 된다.)
+        if daily_loss:
+            day = entry // BARS_PER_DAY_15M
+            if day != _blocked_day:
+                day_loss = sum(v for eb, v in realized if eb <= entry and eb // BARS_PER_DAY_15M == day)
+                # 손익이 자기자본 대비 **비율**이므로 balance=1.0으로 넘긴다.
+                if _guard.check_daily_loss(day_loss, 1.0):
+                    # 라이브는 한 번 걸리면 UTC 자정까지 고정이다 (`scalper.py`의
+                    # `_daily_loss_blocked`). 이후 이익이 실현돼도 그날은 풀리지 않는다.
+                    _blocked_day = day
+            if day == _blocked_day:
+                continue
+
+        if any(s == sym for s, _, _ in active):
             continue
         if len(active) + 1 > max_concurrent:
             continue
-        active.append((sym, exit_b))
+
+        # 방향 분산: 라이브와 같은 판정기를 쓴다. 라이브는 pos dict를 보므로 스냅샷을 만든다.
+        if dir_diversity:
+            snapshot = {f"{s}:{k}": {"signal": ad} for k, (s, _, ad) in enumerate(active)}
+            if not _guard.allow_direction(d, snapshot)[0]:
+                continue
+
+        # G6 BTC 트렌드 게이트: 라이브는 배열 **끝**을 보므로 진입 봉까지 잘라 넘긴다.
+        if btc_gate and d == 1 and btc_close is not None and entry < len(btc_close):
+            window = btc_close[: entry + 1]
+            if not _guard.allow_long(window, _guard.compute_btc_gate(window)):
+                continue
+
+        active.append((sym, exit_b, d))
         accepted.append((sym, entry, exit_b, pnl_val))
+
+        if daily_loss:
+            # 자기자본 대비 영향 = 가격변동 × (레버리지 / 슬롯수). 실현 시점은 청산 봉.
+            realized.append((exit_b, pnl_val * _eq_scale))
 
     pnl = np.array([t[3] for t in accepted]) if accepted else np.empty(0)
     return pnl, accepted
@@ -798,20 +871,42 @@ def pf_from_pnl(pnl: np.ndarray) -> float:
     return pos / neg if neg > 0 else 999.0
 
 
-def compute_metrics(pnl: np.ndarray, data_years: float) -> dict:
+def compute_metrics(pnl: np.ndarray, data_years: float, portfolio_size: int = 1) -> dict:
     """Compute comprehensive performance metrics from PnL array.
 
-    Uses 1x compound model: ``equity *= (1 + pnl_per_trade)``.
-    This is the canonical metrics function for all VR research.
+    Uses compound model with optional portfolio-size scaling:
+    ``equity *= (1 + pnl_per_trade / portfolio_size)``.
+
+    When ``portfolio_size=1`` (default, legacy behavior), each trade compounds
+    at full equity (1x reinvestment). This matches a single-slot strategy where
+    every trade uses all capital — historically correct for per-strategy research
+    at moderate N but mathematically explodes when N × avg_per_trade is large
+    (e.g. Donchian N=1876 × 2%/trade → ann_ret ≈ 1.7B%, Calmar ≈ 61M — real
+    observed r116-prep baseline artifact).
+
+    When ``portfolio_size>1``, each trade uses 1/portfolio_size of equity —
+    the realistic model for a multi-slot portfolio (e.g. ``max_concurrent=10``).
+    Matches live sizing semantics where a single trade cannot consume more than
+    1/N of account equity.
 
     Args:
-        pnl: Array of per-trade PnL values.
+        pnl: Array of per-trade PnL values (fractional, e.g. 0.015 = 1.5%).
         data_years: Duration of data in years (for annualization).
+        portfolio_size: Capital-allocation divisor. Default 1 preserves legacy
+            1x-compound behavior (backward-compat for r41_r65 research). Pass
+            ``VolStraddleConfig().max_concurrent`` (=10) for portfolio-aware
+            metrics. Must be ≥ 1.
 
     Returns:
         Dict with keys: N, PF, EV_bp, t, WR, RR, avg_win_pct,
         avg_loss_pct, ret_pct, max_dd_pct, tpd, ann_ret_pct, calmar.
+
+    Raises:
+        ValueError: If ``portfolio_size < 1``.
     """
+    if portfolio_size < 1:
+        raise ValueError(f"portfolio_size must be >= 1, got {portfolio_size}")
+
     n = len(pnl)
     if n < 2:
         return {
@@ -839,8 +934,9 @@ def compute_metrics(pnl: np.ndarray, data_years: float) -> dict:
     se = float(np.std(pnl) / np.sqrt(n)) * 10000
     t_stat = ev / se if se > 0 else 0.0
 
-    # Equity curve (1x compound) — vectorized via numpy cumproduct
-    equity_curve = np.cumprod(1.0 + pnl)
+    # Equity curve — scaled by portfolio_size to reflect per-slot capital allocation
+    scaled_pnl = pnl / portfolio_size
+    equity_curve = np.cumprod(1.0 + scaled_pnl)
     equity = float(equity_curve[-1])
     peaks = np.maximum.accumulate(equity_curve)
     drawdowns = (peaks - equity_curve) / peaks
@@ -1035,7 +1131,6 @@ def precompute_all_vr(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-@numba.jit(nopython=True, cache=True)
 def sim_ma_cluster_trailing(
     close: np.ndarray,
     high: np.ndarray,
@@ -1107,134 +1202,33 @@ def sim_ma_cluster_trailing(
         (pnl, entry_bars, exit_bars) — each 1-D array of length N_trades.
         Bar indices are in 4h bar units.
     """
-    n = len(close)
-    cap = n // 4 + 1
-    pnl = np.empty(cap, dtype=np.float64)
-    ent = np.empty(cap, dtype=np.int64)
-    ext = np.empty(cap, dtype=np.int64)
-    cnt = 0
-    i = warmup
-    cluster_count = 0
+    # 위임: 공용 엔진 sim_core 가 유일 구현이다 (중복 sim 제거).
+    # 기존 백테스트 숫자 불변은 tests/test_golden_trades.py 가 실데이터로 지킨다.
+    from quantbox.backtest.sim_core import ma_cluster_conditions, sim_drive
 
-    while i < n - 1:
-        if np.isnan(sma200[i]):
-            cluster_count = 0
-            i += 1
-            continue
-
-        ma_max = max(sma20[i], max(sma50[i], max(sma100[i], sma200[i])))
-        ma_min = min(sma20[i], min(sma50[i], min(sma100[i], sma200[i])))
-        if close[i] <= 0.0:
-            i += 1
-            continue
-        spread = (ma_max - ma_min) / close[i]
-
-        if spread <= cluster_pct:
-            cluster_count += 1
-        else:
-            cluster_count = 0
-            i += 1
-            continue
-
-        # Min duration: cluster must have persisted
-        if cluster_count < min_duration:
-            i += 1
-            continue
-
-        # Max duration: zombie filter
-        if max_duration > 0 and cluster_count > max_duration:
-            i += 1
-            continue
-
-        # Breakout: price must be outside the cluster zone
-        if ma_min <= close[i] <= ma_max:
-            i += 1
-            continue
-
-        # Momentum direction confirmation
-        if abs(momentum[i]) < min_momentum:
-            i += 1
-            continue
-        d = 1 if momentum[i] > 0 else -1
-
-        entry = close[i]
-        end = min(i + 1 + max_hold, n)
-        eb = end - 1
-        trade_pnl = 0.0
-        trailing_active = False
-        peak_gain = 0.0
-
-        for j in range(i + 1, end):
-            if d == 1:
-                # Update peak gain from intra-bar high
-                cur_gain = (high[j] - entry) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # G5 parity fix: trail first when active (tighter stop)
-                    trail_level = entry * (1.0 + peak_gain - trail_distance)
-                    if low[j] <= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    if low[j] <= entry * (1.0 - sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if high[j] >= entry * (1.0 + tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-            else:
-                # SHORT
-                cur_gain = (entry - low[j]) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # G5 parity fix: trail first when active (tighter stop)
-                    trail_level = entry * (1.0 - peak_gain + trail_distance)
-                    if high[j] >= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    if high[j] >= entry * (1.0 + sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if low[j] <= entry * (1.0 - tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-        else:
-            # Max-hold exit at close
-            if d == 1:
-                trade_pnl = (close[eb] - entry) / entry
-            else:
-                trade_pnl = (entry - close[eb]) / entry
-
-        if cnt < cap:
-            pnl[cnt] = trade_pnl - cost
-            ent[cnt] = i
-            ext[cnt] = eb
-            cnt += 1
-
-        # One signal per cluster episode — reset after trade
-        cluster_count = 0
-        i = eb + 1
-
-    return pnl[:cnt], ent[:cnt], ext[:cnt]
+    bar_kind, entry_ok, direction = ma_cluster_conditions(
+        close, sma20, sma50, sma100, sma200, momentum, cluster_pct, min_momentum
+    )
+    pnl, ent, ext, _dirs, _rsn = sim_drive(
+        close,
+        high,
+        low,
+        bar_kind,
+        entry_ok,
+        direction,
+        min_duration,
+        max_duration,
+        sl,
+        tp,
+        trail_activate,
+        trail_distance,
+        max_hold,
+        cost,
+        warmup,
+        4,
+        0,  # cap_divisor=4 (n//4+1), cooldown=off
+    )
+    return pnl, ent, ext
 
 
 def collect_ma_cluster_trades(
@@ -1250,13 +1244,21 @@ def collect_ma_cluster_trades(
     trail_activate: float | None = None,
     trail_distance: float | None = None,
     max_hold: int | None = None,
-    cost: float = COST_DIRECTIONAL,
+    cost: float | None = None,
 ) -> list[tuple[str, int, int, float]]:
     """Collect MA cluster trailing trades for all whitelist symbols (4h only).
 
     Precomputes SMA(20/50/100/200) and momentum(8) on 4h bars, then runs
     ``sim_ma_cluster_trailing`` and converts bar indices to the 15m base
     timeline used by ``portfolio_sim``.
+
+    ⚠️ **재구현 경고 — 라이브와 2.32x 차이 (2026-07-18 실측).** 이 함수의 진입
+    스캔은 라이브 ``signals.check_ma_cluster`` 를 재구현한 것이고, 클러스터 에피소드당
+    1회여야 할 진입이 재진입으로 **2.32배** 발생한다(3,836 vs 라이브 1,652, 유령 56.9%).
+    즉 **라이브 실거래는 이 함수를 쓰지 않으며(strategy.py 가 check_ma_cluster 를 호출),
+    이 백테스트만 과대**하다. 라이브 기준 성과가 필요하면 ``sim_core.run_ma_cluster_live``
+    를 써라(진입 PF 1.9→2.0, 연 40.5%→17.8%). 이 함수는 기존 백테스트 숫자 재현용으로만
+    유지된다. 상세: docs/refactor/research_audit.md, tests/test_sim_core_live_parity.py.
 
     Parameters default to ``VolStraddleConfig`` values (single source of truth).
     Pass explicit values only for parameter sweeps.
@@ -1274,7 +1276,9 @@ def collect_ma_cluster_trades(
         trail_activate: Gain to activate trailing (default: cfg.ma_cluster_trail_activate).
         trail_distance: Trail distance from peak (default: cfg.ma_cluster_trail_distance).
         max_hold: Maximum bars to hold in 4h units (default: cfg.ma_cluster_max_hold_4h).
-        cost: Round-trip transaction cost (default: COST_DIRECTIONAL = 0.0008).
+        cost: Round-trip transaction cost.  G4: ``None`` reads ``cfg.round_trip_cost``
+            at call time — module-level constants are frozen at import and would
+            silently ignore a config change made after import.
 
     Returns:
         List of (symbol, entry_15m_bar, exit_15m_bar, pnl) sorted by symbol.
@@ -1286,6 +1290,8 @@ def collect_ma_cluster_trades(
     cfg = VolStraddleConfig()
 
     # Resolve params from config defaults
+    _cost = cost if cost is not None else cfg.round_trip_cost
+    _warmup_4h = get_trade_sim_config()["tf_4h"][2]
     _cluster_pct = cluster_pct if cluster_pct is not None else cfg.ma_cluster_pct
     _min_duration = min_duration if min_duration is not None else cfg.ma_cluster_min_duration
     _max_duration = max_duration if max_duration is not None else cfg.ma_cluster_max_duration
@@ -1348,8 +1354,8 @@ def collect_ma_cluster_trades(
             _trail_activate,
             _trail_distance,
             _max_hold,
-            cost,
-            WARMUP_4h,
+            _cost,
+            _warmup_4h,
         )
 
         for k in range(len(p)):
@@ -1365,7 +1371,6 @@ def collect_ma_cluster_trades(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-@numba.jit(nopython=True, cache=True)
 def sim_donchian_trailing(
     close: np.ndarray,
     high: np.ndarray,
@@ -1425,137 +1430,33 @@ def sim_donchian_trailing(
         (pnl, entry_bars, exit_bars) - each 1-D array of length N_trades.
         Bar indices are in 4h bar units.
     """
-    n = len(close)
-    cap = n // 4 + 1
-    pnl = np.empty(cap, dtype=np.float64)
-    ent = np.empty(cap, dtype=np.int64)
-    ext = np.empty(cap, dtype=np.int64)
-    cnt = 0
-    i = warmup
-    cooldown = 0
+    # 위임: 공용 엔진 sim_core 가 유일 구현이다 (중복 sim 제거).
+    # 기존 백테스트 숫자 불변은 tests/test_golden_trades.py 가 실데이터로 지킨다.
+    from quantbox.backtest.sim_core import donchian_conditions, sim_drive
 
-    while i < n - 1:
-        # Count down cooldown
-        if cooldown > 0:
-            cooldown -= 1
-            i += 1
-            continue
-
-        # Need enough bars for channel and volume SMA
-        if i < lookback or i < vol_sma_period:
-            i += 1
-            continue
-
-        # Donchian channel from completed bars (no lookahead)
-        chan_high = high[i - lookback]
-        chan_low = low[i - lookback]
-        for k in range(i - lookback + 1, i):
-            if high[k] > chan_high:
-                chan_high = high[k]
-            if low[k] < chan_low:
-                chan_low = low[k]
-
-        # Volume spike: volume[i] vs SMA of completed bars
-        vol_sum = 0.0
-        for k in range(i - vol_sma_period, i):
-            vol_sum += volume[k]
-        vol_sma = vol_sum / vol_sma_period
-        spike = volume[i] > vol_mult * vol_sma
-
-        if not spike:
-            i += 1
-            continue
-
-        # Breakout direction
-        d = 0
-        if close[i] > chan_high and (close[i] - chan_high) / chan_high > breakout_pct:
-            d = 1
-        elif close[i] < chan_low and chan_low > 0.0 and (chan_low - close[i]) / chan_low > breakout_pct:
-            d = -1
-
-        if d == 0:
-            i += 1
-            continue
-
-        # Signal fired - set cooldown
-        cooldown = cooldown_bars
-
-        entry = close[i]
-        end = min(i + 1 + max_hold, n)
-        eb = end - 1
-        trade_pnl = 0.0
-        trailing_active = False
-        peak_gain = 0.0
-
-        for j in range(i + 1, end):
-            if d == 1:
-                # Update peak gain from intra-bar high
-                cur_gain = (high[j] - entry) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # G5 parity fix: trail first when active (tighter stop)
-                    trail_level = entry * (1.0 + peak_gain - trail_distance)
-                    if low[j] <= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    if low[j] <= entry * (1.0 - sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if high[j] >= entry * (1.0 + tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-            else:
-                # SHORT
-                cur_gain = (entry - low[j]) / entry
-                if cur_gain > peak_gain:
-                    peak_gain = cur_gain
-
-                if not trailing_active and peak_gain >= trail_activate:
-                    trailing_active = True
-
-                if trailing_active:
-                    # G5 parity fix: trail first when active (tighter stop)
-                    trail_level = entry * (1.0 - peak_gain + trail_distance)
-                    if high[j] >= trail_level:
-                        trade_pnl = max(peak_gain - trail_distance, -sl)
-                        eb = j
-                        break
-                else:
-                    if high[j] >= entry * (1.0 + sl):
-                        trade_pnl = -sl
-                        eb = j
-                        break
-
-                if low[j] <= entry * (1.0 - tp):
-                    trade_pnl = tp
-                    eb = j
-                    break
-        else:
-            # Max-hold exit at close
-            if d == 1:
-                trade_pnl = (close[eb] - entry) / entry
-            else:
-                trade_pnl = (entry - close[eb]) / entry
-
-        if cnt < cap:
-            pnl[cnt] = trade_pnl - cost
-            ent[cnt] = i
-            ext[cnt] = eb
-            cnt += 1
-
-        i = eb + 1
-
-    return pnl[:cnt], ent[:cnt], ext[:cnt]
+    bar_kind, entry_ok, direction = donchian_conditions(
+        close, high, low, volume, lookback, vol_sma_period, vol_mult, breakout_pct
+    )
+    pnl, ent, ext, _dirs, _rsn = sim_drive(
+        close,
+        high,
+        low,
+        bar_kind,
+        entry_ok,
+        direction,
+        1,
+        0,  # min_duration=1, max_duration=off (게이팅은 entry_ok가 전담)
+        sl,
+        tp,
+        trail_activate,
+        trail_distance,
+        max_hold,
+        cost,
+        warmup,
+        2,
+        cooldown_bars,  # cap_divisor=2 (n//2+1), donchian은 감소 쿨다운 사용
+    )
+    return pnl, ent, ext
 
 
 def collect_donchian_trades(
@@ -1572,7 +1473,7 @@ def collect_donchian_trades(
     trail_activate: float | None = None,
     trail_distance: float | None = None,
     max_hold: int | None = None,
-    cost: float = COST_DIRECTIONAL,
+    cost: float | None = None,
 ) -> list[tuple[str, int, int, float]]:
     """Collect Donchian channel breakout trades for all whitelist symbols (4h only).
 
@@ -1595,7 +1496,8 @@ def collect_donchian_trades(
         trail_activate: Gain to activate trailing (default: cfg.donchian_trail_activate).
         trail_distance: Trail distance from peak (default: cfg.donchian_trail_distance).
         max_hold: Maximum bars to hold in 4h units (default: cfg.donchian_max_hold_4h).
-        cost: Round-trip transaction cost (default: COST_DIRECTIONAL = 0.0008).
+        cost: Round-trip transaction cost.  G4: ``None`` reads ``cfg.round_trip_cost``
+            at call time (see ``collect_ma_cluster_trades``).
 
     Returns:
         List of (symbol, entry_15m_bar, exit_15m_bar, pnl) sorted by symbol.
@@ -1606,6 +1508,8 @@ def collect_donchian_trades(
     cfg = VolStraddleConfig()
 
     # Resolve params from config defaults
+    _cost = cost if cost is not None else cfg.round_trip_cost
+    _warmup_4h = get_trade_sim_config()["tf_4h"][2]
     _lookback = lookback if lookback is not None else cfg.donchian_lookback
     _vol_sma_period = vol_sma_period if vol_sma_period is not None else cfg.donchian_vol_sma
     _vol_mult = vol_mult if vol_mult is not None else cfg.donchian_vol_mult
@@ -1649,8 +1553,8 @@ def collect_donchian_trades(
             _trail_activate,
             _trail_distance,
             _max_hold,
-            cost,
-            WARMUP_4h,
+            _cost,
+            _warmup_4h,
         )
 
         for k in range(len(p)):
