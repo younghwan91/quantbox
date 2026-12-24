@@ -45,7 +45,6 @@ import time
 from datetime import datetime, timezone
 
 import numpy as np
-from binance.client import Client
 from binance.exceptions import BinanceAPIException
 from dotenv import load_dotenv
 
@@ -93,6 +92,7 @@ from quantbox.core.lifecycle import (
 )
 
 # ── Reliability modules (Phase 3 integration) ──
+from quantbox.core.binance_client import ThreadSafeClient as Client
 from quantbox.core.heartbeat import Heartbeat  # noqa: F401 (patched by tests)
 from quantbox.core.rate_limiter import RateLimiter
 from quantbox.core.sd_notify import sd_notify
@@ -1019,6 +1019,10 @@ class RubberBandScalper(
         self._check_divergence()
         if self.strategy.n_active > 0 or self._cycle_count % 4 == 0:
             self._log_summary(balance)
+        self._beat()
+
+    def _beat(self) -> None:
+        """사이클이 정상으로 끝났음을 기록한다."""
         try:
             if self._heartbeat is not None:
                 self._heartbeat.beat()
@@ -1048,6 +1052,7 @@ class RubberBandScalper(
 
         halt_stop, risk_blocked = self._check_risk_and_halt(balance)
         if halt_stop:
+            self._beat()  # 낙폭 중단도 정상 사이클이다. 빠지면 '루프 정지' 오경보가 난다
             return
 
         btc_close, btc_close_4h = self._sync_exchange()
@@ -2135,7 +2140,12 @@ def main():
     )
     args = parser.parse_args()
 
-    setup_logging(strategy_name=args.strategy, paper_mode=args.paper, git_commit=GIT_COMMIT)
+    setup_logging(
+        strategy_name=args.strategy,
+        paper_mode=args.paper,
+        git_commit=GIT_COMMIT,
+        max_age_days=get_settings().state_max_log_age_days,
+    )
 
     vs_config = VolStraddleConfig(**({"max_concurrent": args.max_slots} if args.max_slots is not None else {}))
 

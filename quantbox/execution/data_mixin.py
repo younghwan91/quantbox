@@ -30,6 +30,9 @@ class DataMixin:
         """Get top-N USDT-M futures symbols by volume."""
         try:
             exchange_info = self.client.futures_exchange_info()
+            if self._exchange_info_fetched:
+                # 거래소가 호가·수량 단위를 바꾸면 옛 값으로 낸 SL 이 거부된다
+                self._cache_symbol_filters(exchange_info)
             usdt_symbols = [
                 s["symbol"]
                 for s in exchange_info["symbols"]
@@ -61,10 +64,29 @@ class DataMixin:
             logger.error(f"Symbol fetch failed: {e}")
             return []
 
+    def _cache_symbol_filters(self: "ScalperProtocol", info: dict[str, Any]) -> None:
+        """거래소 정보의 정밀도·필터를 심볼 캐시에 넣고 max_notional 을 다시 받는다."""
+        for sym_info in info["symbols"]:
+            result: dict[str, Any] = {
+                "quantity_precision": sym_info["quantityPrecision"],
+                "price_precision": sym_info["pricePrecision"],
+            }
+            for f in sym_info["filters"]:
+                if f["filterType"] == "LOT_SIZE":
+                    result["step_size"] = float(f["stepSize"])
+                    result["min_qty"] = float(f["minQty"])
+                elif f["filterType"] == "PRICE_FILTER":
+                    result["tick_size"] = float(f["tickSize"])
+                elif f["filterType"] == "MIN_NOTIONAL":
+                    result["min_notional"] = float(f.get("notional", 5))
+            self._symbol_info_cache[sym_info["symbol"]] = result
+        # 1 API call covers all 800+ symbols at once.
+        self._preload_max_notional()
+
     def _preload_max_notional(self: "ScalperProtocol") -> None:
         """Bulk-load max_notional for all symbols from Binance leverage brackets.
 
-        Called once after the exchange_info bulk fetch populates _symbol_info_cache.
+        Called after each exchange_info fetch populates _symbol_info_cache.
         Uses a single API call (no symbol arg) to retrieve all 800+ symbol brackets,
         then sets 'max_notional' on every cached symbol in one pass.
 
@@ -124,24 +146,8 @@ class DataMixin:
         try:
             if not self._exchange_info_fetched:
                 info = self.client.futures_exchange_info()
-                for sym_info in info["symbols"]:
-                    result: dict[str, Any] = {
-                        "quantity_precision": sym_info["quantityPrecision"],
-                        "price_precision": sym_info["pricePrecision"],
-                    }
-                    for f in sym_info["filters"]:
-                        if f["filterType"] == "LOT_SIZE":
-                            result["step_size"] = float(f["stepSize"])
-                            result["min_qty"] = float(f["minQty"])
-                        elif f["filterType"] == "PRICE_FILTER":
-                            result["tick_size"] = float(f["tickSize"])
-                        elif f["filterType"] == "MIN_NOTIONAL":
-                            result["min_notional"] = float(f.get("notional", 5))
-                    self._symbol_info_cache[sym_info["symbol"]] = result
+                self._cache_symbol_filters(info)
                 self._exchange_info_fetched = True
-                # Bulk-load max_notional for all symbols now that the cache is
-                # populated.  1 API call covers all 800+ symbols at once.
-                self._preload_max_notional()
             return self._symbol_info_cache.get(symbol, {})
         except Exception as e:
             logger.error(f"Symbol info fetch failed for {symbol}: {e}")

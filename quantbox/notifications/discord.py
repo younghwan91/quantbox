@@ -54,6 +54,7 @@ class DiscordNotifier:
     # Fallback file for alerts that couldn't reach Discord
     _fallback_path: Path = Path("logs/alerts/missed_alerts.jsonl")
     _fallback_enabled: bool = True
+    MAX_RETRY_WAIT_S = 5.0
     MAX_FALLBACK_ALERT_SIZE_MB: int = 5
 
     def __init__(self, webhook_url: str | None = None):
@@ -94,8 +95,10 @@ class DiscordNotifier:
                     retry_after = float(r.json().get("retry_after", 1))
                 except Exception:
                     retry_after = 1.0
-                time.sleep(retry_after)
-                r = requests.post(self.webhook_url, json=data, timeout=5)
+                # 매매 루프에서 호출되므로 오래 기다리지 않는다. 못 보낸 알림은 파일에 남는다
+                if retry_after <= self.MAX_RETRY_WAIT_S:
+                    time.sleep(retry_after)
+                    r = requests.post(self.webhook_url, json=data, timeout=5)
 
             if r.status_code == 204:
                 return True
