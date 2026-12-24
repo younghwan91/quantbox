@@ -14,7 +14,9 @@ import sys
 from pathlib import Path
 
 DB = Path(__file__).parent.parent / "data" / "journal.sqlite"
-REAL_FILTER = "ABS(pnl_pct) < 10 AND symbol NOT LIKE 'TEST%' AND symbol NOT LIKE '%:%'"
+# |pnl_pct| 는 가격 변동률(%)이다. TP 가 20% 까지 가므로 10% 로 자르면 큰 수익 거래가 빠진다.
+# 50% 는 체결가 0 으로 기록된 -100% 같은 깨진 행만 거른다.
+REAL_FILTER = "ABS(pnl_pct) < 50 AND symbol NOT LIKE 'TEST%' AND symbol NOT LIKE '%:%'"
 
 
 def connect():

@@ -14,7 +14,7 @@ tmux list-sessions 2>/dev/null
 pgrep -af "quantbox.scalper"
 ```
 ```bash
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 echo "Log: $LIVE_LOG"
 echo "Age: $(( ($(date +%s) - $(stat -c %Y "$LIVE_LOG")) ))s"

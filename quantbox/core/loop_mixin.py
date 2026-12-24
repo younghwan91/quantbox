@@ -145,6 +145,7 @@ class LoopMixin:
             ma_cluster_min_momentum=vc.ma_cluster_min_momentum,
             ma_cluster_sl=vc.ma_cluster_sl,
             ma_cluster_tp=vc.ma_cluster_tp,
+            ma_cluster_trail_enabled=vc.ma_cluster_trail_enabled,
             ma_cluster_trail_activate=vc.ma_cluster_trail_activate,
             ma_cluster_trail_distance=vc.ma_cluster_trail_distance,
             ma_cluster_leverage=vc.ma_cluster_leverage,

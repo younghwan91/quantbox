@@ -102,6 +102,7 @@ def print_system_info(
     ma_cluster_min_momentum: float = 0.0,
     ma_cluster_sl: float = 0.0,
     ma_cluster_tp: float = 0.0,
+    ma_cluster_trail_enabled: bool = False,
     ma_cluster_trail_activate: float = 0.0,
     ma_cluster_trail_distance: float = 0.0,
     ma_cluster_leverage: float = 0.0,
@@ -169,17 +170,21 @@ def print_system_info(
     print()
 
     _print_section("STRATEGIES")
-    # Show risk-based leverage: L = risk_per_trade × max_concurrent / SL
-    _vr_lev = risk_per_trade * max_slots / stop_mult if stop_mult > 0 else leverage_base
-    _print_row("VR Directional", f"{Color.GREEN}ENABLED{Color.RESET} (D_mom8, {_vr_lev:.0f}x)")
+
+    # 실제 주문이 쓰는 레버리지. quantbox.execution.sizing.risk_based_leverage 와 같은 식이다.
+    def _lev(sl: float, fallback: float) -> float:
+        return max(1.0, min(leverage_max, risk_per_trade * max_slots / sl)) if sl > 0 else fallback
+
+    _vr_lev = _lev(stop_mult, leverage_base)
+    _ma_lev = _lev(ma_cluster_sl, ma_cluster_leverage)
+    _dc_lev = _lev(donchian_sl, donchian_leverage)
+    _print_row("VR Directional", f"{Color.GREEN}ENABLED{Color.RESET} (D_mom8, {_vr_lev:.1f}x)")
     if ma_cluster_enabled:
-        _ma_lev = risk_per_trade * max_slots / ma_cluster_sl if ma_cluster_sl > 0 else ma_cluster_leverage
-        _print_row("MA Cluster", f"{Color.GREEN}ENABLED{Color.RESET} ({_ma_lev:.0f}x)")
+        _print_row("MA Cluster", f"{Color.GREEN}ENABLED{Color.RESET} ({_ma_lev:.1f}x)")
     else:
         _print_row("MA Cluster", f"{Color.RED}DISABLED{Color.RESET}")
     if donchian_enabled:
-        _dc_lev = risk_per_trade * max_slots / donchian_sl if donchian_sl > 0 else donchian_leverage
-        _print_row("Donchian", f"{Color.GREEN}ENABLED{Color.RESET} ({_dc_lev:.0f}x)")
+        _print_row("Donchian", f"{Color.GREEN}ENABLED{Color.RESET} ({_dc_lev:.1f}x)")
     else:
         _print_row("Donchian", f"{Color.RED}DISABLED{Color.RESET}")
     print()
@@ -189,7 +194,7 @@ def print_system_info(
     _print_row("SL / TP", f"{stop_mult * 100:.0f}% / {target * 100:.0f}%")
     _print_row("Trail", f"{d_trail_activate * 100:.1f}%→{d_trail_distance * 100:.1f}% (activate→distance)")
     _print_row("Max Hold", f"{max_hold} bars")
-    _print_row("Leverage", f"{_vr_lev:.0f}x (risk={risk_per_trade * 100:.0f}%×N={max_slots}/SL={stop_mult * 100:.0f}%)")
+    _print_row("Leverage", f"{_vr_lev:.1f}x (risk={risk_per_trade * 100:g}%×N={max_slots}/SL={stop_mult * 100:.0f}%)")
     print()
 
     if ma_cluster_enabled:
@@ -200,9 +205,11 @@ def print_system_info(
         _print_row("SL / TP", f"{ma_cluster_sl * 100:.0f}% / {ma_cluster_tp * 100:.0f}%")
         _print_row(
             "Trail",
-            f"{ma_cluster_trail_activate * 100:.1f}%→{ma_cluster_trail_distance * 100:.1f}% (activate→distance)",
+            f"{ma_cluster_trail_activate * 100:.1f}%→{ma_cluster_trail_distance * 100:.1f}% (activate→distance)"
+            if ma_cluster_trail_enabled
+            else "OFF",
         )
-        _print_row("Leverage", f"{ma_cluster_leverage:.0f}x")
+        _print_row("Leverage", f"{_ma_lev:.1f}x")
         print()
 
     if donchian_enabled:
@@ -214,7 +221,7 @@ def print_system_info(
             "Trail",
             f"{donchian_trail_activate * 100:.1f}%→{donchian_trail_distance * 100:.1f}% (activate→distance)",
         )
-        _print_row("Leverage", f"{donchian_leverage:.0f}x")
+        _print_row("Leverage", f"{_dc_lev:.1f}x")
         print()
 
 

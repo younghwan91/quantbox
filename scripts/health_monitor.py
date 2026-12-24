@@ -273,7 +273,7 @@ def check_straddle_orphans(state: dict) -> bool:
     return False
 
 
-def check_straddle_pairs(state: dict) -> None:
+def check_straddle_pairs(state: dict) -> bool:
     """straddle_pair_id 기반 고아 레그 체크 (intra-session 고아 감지 백스탑).
 
     scalper 내부의 Phase 3 고아 감지가 놓친 케이스를 잡습니다.
@@ -294,8 +294,9 @@ def check_straddle_pairs(state: dict) -> None:
             [{"name": "고아", "value": "\n".join(orphaned), "inline": False}],
             critical=len(orphaned) > 1,
         )
-    else:
-        ok_msg(f"Straddle pairs: {straddle_count // 2}쌍, 고아=0")
+        return True
+    ok_msg(f"Straddle pairs: {straddle_count // 2}쌍, 고아=0")
+    return False
 
 
 def check_drawdown(state: dict) -> bool:
@@ -315,8 +316,9 @@ def check_drawdown(state: dict) -> bool:
         src = "paper_balance"
 
     if not balance:
-        ok_msg("DD 확인 불가 (balance 조회 실패)")
-        return False
+        # 확인하지 못한 것은 정상이 아니다 — 라이브에서 API 가 죽으면 이 경보가 유일한 신호다
+        alert("DD 확인 불가", f"balance 조회 실패 ({src}). 드로다운을 확인하지 못했습니다.")
+        return True
 
     dd = (hwm - balance) / hwm
     dd_pct = dd * 100
@@ -348,12 +350,12 @@ def check_drawdown(state: dict) -> bool:
     return False
 
 
-def check_bracket_coverage(state: dict) -> None:
+def check_bracket_coverage(state: dict) -> bool:
     """Check that every active position has a server SL algo order."""
     positions = state.get("positions", {})
     if not positions:
         ok_msg("Bracket coverage: no positions")
-        return
+        return False
 
     unprotected = []
     for sym, pos in positions.items():
@@ -367,11 +369,12 @@ def check_bracket_coverage(state: dict) -> None:
             f"SL 없는 포지션: {', '.join(unprotected)}",
             critical=len(unprotected) > 1,
         )
-    else:
-        ok_msg(f"Bracket coverage: all {len(positions)} positions have SL")
+        return True
+    ok_msg(f"Bracket coverage: all {len(positions)} positions have SL")
+    return False
 
 
-def check_restart_frequency(state: dict) -> None:
+def check_restart_frequency(state: dict) -> bool:
     """Alert if restart_count > 3 (rapid restart scenario)."""
     restart_count = state.get("restart_count", 0)
     last_restart = state.get("last_restart_at")
@@ -386,18 +389,23 @@ def check_restart_frequency(state: dict) -> None:
             ],
             critical=restart_count > 5,
         )
-    else:
-        ok_msg(f"Restart frequency: count={restart_count} (OK)")
+        return True
+    ok_msg(f"Restart frequency: count={restart_count} (OK)")
+    return False
 
 
 def check_ghost_positions(state: dict) -> bool:
     """Alert if state has positions not found on exchange (≥ 2 bars old)."""
+    if state.get("paper_mode", True):
+        ok_msg("Ghost 체크 해당 없음 (paper)")
+        return False
+
     state_positions = state.get("positions", {})
     exchange_pos = get_exchange_positions()
 
     if exchange_pos is None:
-        ok_msg("Ghost 체크 건너뜀 (Binance API 미응답)")
-        return False
+        alert("Ghost 확인 불가", "Binance 포지션 조회 실패. state 와 거래소를 비교하지 못했습니다.")
+        return True
 
     ghosts = []
     for pos_key, pos in state_positions.items():
@@ -442,11 +450,11 @@ def run_checks() -> int:
     n_alerts += int(check_stale_state(state))
     n_alerts += int(check_journal_drift(state))
     n_alerts += int(check_straddle_orphans(state))
-    check_straddle_pairs(state)
+    n_alerts += int(check_straddle_pairs(state))
     n_alerts += int(check_drawdown(state))
     n_alerts += int(check_ghost_positions(state))
-    check_bracket_coverage(state)
-    check_restart_frequency(state)
+    n_alerts += int(check_bracket_coverage(state))
+    n_alerts += int(check_restart_frequency(state))
 
     if n_alerts == 0:
         print("[MONITOR] ✅ All checks passed")
