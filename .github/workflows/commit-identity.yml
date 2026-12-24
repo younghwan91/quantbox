@@ -15,6 +15,8 @@ name: Commit Identity Guard
 on:
   push:
   pull_request:
+    # edited: 베이스 브랜치를 바꾸면 검사 범위도 바뀌므로 다시 돌린다.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -42,32 +44,36 @@ jobs:
             48156556+younghwan91@users.noreply.github.com
             noreply@github.com
             49699333+dependabot[bot]@users.noreply.github.com
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
 
           # PR이면 base..head, push면 이번에 밀린 커밋만 본다.
           # 히스토리 전체를 검사하면 과거 사고 때문에 영원히 실패한다.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-          elif [ "${{ github.ref_type }}" = "tag" ]; then
-            # 태그 푸시는 새 커밋을 만들지 않는다. before 가 0 이라 아래 폴백을 타면
-            # 히스토리 50개를 다시 훑고, 과거 머지 커밋 때문에 영원히 실패한다.
-            # 기본 브랜치에 아직 없는 커밋만 본다 (보통 0개).
-            BASE="origin/${{ github.event.repository.default_branch }}"
-            if git rev-parse --verify -q "$BASE" >/dev/null; then
-              RANGE="$BASE..${{ github.sha }}"
-            else
-              RANGE="${{ github.sha }}~1..${{ github.sha }}"
-            fi
-          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] \
-               && git cat-file -e "${{ github.event.before }}" 2>/dev/null; then
-            RANGE="${{ github.event.before }}..${{ github.sha }}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE=("$PR_BASE..$PR_HEAD")
+          elif [ "$REF_TYPE" = "branch" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE" 2>/dev/null; then
+            RANGE=("$BEFORE..$SHA")
           else
-            # 새 브랜치/강제 푸시 등 before를 못 쓰는 경우: 최근 50개만
-            RANGE="$(git rev-list -n 50 ${{ github.sha }} | tail -1)^..${{ github.sha }}" || RANGE="${{ github.sha }}"
+            # 태그, 새 브랜치, before 를 못 쓰는 강제 푸시:
+            # 기본 브랜치와 develop 에 아직 없는 커밋만 본다 (태그는 보통 0개).
+            RANGE=("$SHA")
+            for base in "$DEFAULT_BRANCH" develop; do
+              if [ "$REF_TYPE/$REF_NAME" != "branch/$base" ] && git rev-parse --verify -q "origin/$base" >/dev/null; then
+                RANGE+=("^origin/$base")
+              fi
+            done
           fi
 
-          echo "검사 범위: $RANGE"
+          echo "검사 범위: ${RANGE[*]}"
           echo
 
           # 허용 목록을 정규화 (빈 줄·공백 제거)
@@ -76,16 +82,25 @@ jobs:
           echo "$ALLOWED" | sed 's/^/  /'
           echo
 
+          # 변수에 먼저 담는다. 범위가 잘못돼 git log 가 실패하면 여기서 잡도 실패한다.
+          LOG=$(git log --format='%h|author|%ae%n%h|committer|%ce' "${RANGE[@]}")
+          if [ "$REF_TYPE" = "tag" ]; then
+            # 주석 태그에는 태그를 만든 사람의 이메일이 따로 남는다.
+            # checkout 이 태그를 커밋으로 풀어 두는 경우가 있어 태그 객체를 다시 받는다.
+            git fetch -q --force origin "refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            TAGGER=$(git for-each-ref --format='%(taggeremail:trim)' "refs/tags/$REF_NAME")
+            [ -z "$TAGGER" ] || LOG+=$'\n'"$REF_NAME|tagger|$TAGGER"
+          fi
+
+          # 이메일은 출력하지 않는다 — 공개 레포의 Actions 로그는 누구나 읽는다.
           BAD=0
-          while IFS='|' read -r sha author committer subject; do
-            [ -z "$sha" ] && continue
-            for email in "$author" "$committer"; do
-              if ! echo "$ALLOWED" | grep -Fxq "$email"; then
-                echo "::error::${sha:0:8} 허용되지 않은 이메일: $email  ($subject)"
-                BAD=1
-              fi
-            done
-          done < <(git log --format='%H|%ae|%ce|%s' "$RANGE" 2>/dev/null || true)
+          while IFS='|' read -r id role email; do
+            [ -z "$id" ] && continue
+            if ! grep -Fxq -- "$email" <<< "$ALLOWED"; then
+              echo "::error::$id 의 $role 이메일이 허용 목록에 없다 (확인: git log -1 --format='%ae %ce' $id)"
+              BAD=1
+            fi
+          done <<< "$LOG"
 
           if [ "$BAD" -eq 1 ]; then
             echo

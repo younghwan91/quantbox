@@ -105,3 +105,20 @@ def test_baseline_is_current():
     assert on_disk == freshly_built, (
         "baseline이 낡았다. 갱신: uv run python scripts/check_research_params.py --update-baseline"
     )
+
+
+# ──────────────────────────────────────────────────────────────────────────
+#  예전에 새던 형태
+# ──────────────────────────────────────────────────────────────────────────
+def test_catches_forms_that_used_to_slip_through(tmp_path):
+    p = _write(
+        tmp_path,
+        "VR_LN = 3.0  # 30/10\nd_tp = 0.12\nd_sl = 0.01  # 1%\ncfg = dict(d_tp=0.15, d_sl=0.02)\nrun(\n    d_sl=0.03,\n)\n",
+    )
+    sigs = {v[3] for v in check_file(p)}
+    assert {"VR_LN=3.0", "d_tp=0.12", "d_sl=0.01", "d_tp=0.15", "d_sl=0.02", "d_sl=0.03"} <= sigs
+
+
+def test_prose_and_messages_are_not_violations(tmp_path):
+    p = _write(tmp_path, 'print("d_tp=0.12: dead parameter")\nNOTE = """validates d_sl=0.006 (r67)"""\n')
+    assert check_file(p) == []
