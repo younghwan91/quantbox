@@ -96,8 +96,10 @@ _AMBIGUOUS_API_CODES = frozenset({-1000, -1001, -1006, -1007})
 def _is_ambiguous_error(e: Exception) -> bool:
     """요청이 거래소에 접수됐을 수도 있는 오류인지 (타임아웃·연결 끊김·5xx)."""
     if isinstance(e, BinanceAPIException):
-        # code 0 은 본문이 JSON 이 아닌 응답 (게이트웨이 5xx)
-        return e.code in _AMBIGUOUS_API_CODES or e.code == 0
+        if e.code == -1008:  # 과부하로 처리하지 않았다는 확정 응답
+            return False
+        # code 0/None 은 본문에 오류 코드가 없는 응답 (게이트웨이 5xx)
+        return e.code in _AMBIGUOUS_API_CODES or not e.code or (e.status_code or 0) >= 500
     return isinstance(e, (requests.exceptions.RequestException, BinanceRequestException, TimeoutError, ConnectionError))
 
 
@@ -143,6 +145,8 @@ class LimitOrderChaser:
         self.client = client
         self.config = config or ChaseConfig()
         self.paper_mode = paper_mode
+        #: 마지막 추격에서 끝내 상태를 확정하지 못한 주문. 호출자가 추적해야 한다.
+        self.unresolved_ref: dict[str, str] | None = None
 
     def get_best_price(self, symbol: str, side: str) -> float:
         """현재 best bid(매수 시) 또는 best ask(매도 시) 조회.
@@ -508,6 +512,27 @@ class LimitOrderChaser:
             maker_fill=False,
         )
 
+    def close_at_market(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        step_size: float,
+        quantity_precision: int,
+        position_side: str | None,
+    ) -> tuple[float, float, str] | str | None:
+        """추격 없이 바로 시장가로 닫는다. 반환값은 ``_market_fallback`` 과 같다."""
+        return self._market_fallback(
+            symbol,
+            side,
+            quantity,
+            step_size,
+            quantity_precision,
+            reduce_only=position_side is None,
+            position_side=position_side,
+            client_order_id=_client_id(f"QB_{symbol}_{side}", str(int(time.time() * 1000))),
+        )
+
     def _market_fallback(
         self,
         symbol: str,
@@ -621,6 +646,7 @@ class LimitOrderChaser:
         client_id: str | None = None,
         max_retries: int = 3,
         retry_interval: float = 0.5,
+        max_seconds: float = 15.0,
     ) -> tuple[float, float] | None:
         """주문을 취소하고 최종 (체결수량, 평균가)를 확정한다.
 
@@ -631,6 +657,7 @@ class LimitOrderChaser:
             client_id: order_id 를 모를 때 쓰는 newClientOrderId.
             max_retries: 상태 조회 최대 횟수.
             retry_interval: 조회 간격 (초).
+            max_seconds: 이 시간이 지나면 새 시도를 하지 않는다. 그동안 다른 포지션 관리가 멈춘다.
 
         Returns:
             확정된 (executed_qty, avg_price). 주문이 존재하지 않으면 (0.0, 0.0).
@@ -639,7 +666,10 @@ class LimitOrderChaser:
         ref: dict = {"orderId": int(order_id)} if order_id else {"origClientOrderId": client_id}
         cancelled = False
         not_found = 0
+        started = time.monotonic()
         for attempt in range(max_retries):
+            if time.monotonic() - started > max_seconds:
+                break
             if not cancelled:
                 try:
                     resp = self.client.futures_cancel_order(symbol=symbol, **ref)
@@ -660,6 +690,7 @@ class LimitOrderChaser:
         # 생성 응답을 못 받은 주문만 "없음"으로 볼 수 있다. orderId 를 받은 주문의 -2013 은 조회 지연이다.
         if order_id is None and not_found == max_retries:
             return 0.0, 0.0
+        self.unresolved_ref = {"order_id": order_id} if order_id else {"client_id": client_id or ""}
         return None
 
     def _verify_market_order(

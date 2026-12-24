@@ -235,25 +235,49 @@ def _exchange_position(scalper, qty: float) -> None:
 
 
 class TestServerFillResidual:
-    @pytest.mark.parametrize("filled_id", ["11", "12"])
-    def test_sl_tp_fill_closes_what_is_left(self, filled_id):
-        """STOP/TP LIMIT 이 가격을 놓치면 남은 포지션을 닫는다 (규칙 #9)."""
+    @staticmethod
+    def _sync_with_gap(close_result, filled_id="11", quantities=(5.0, 5.0, 0.0)):
+        """SL(11)/TP(12) 가 발동했지만 LIMIT 이 가격을 놓쳐 포지션이 남은 상태에서 동기화한다."""
         scalper = _make_vs_scalper()
-        _track(scalper)
-        _exchange_position(scalper, 5.0)
+        pos = _track(scalper)
+        scalper.client.futures_position_information.side_effect = [
+            [{"symbol": "TESTUSDT", "positionSide": "LONG", "positionAmt": str(q)}] for q in quantities
+        ]
         scalper._algo_api = MagicMock()
         scalper._algo_api.list_open_orders.return_value = []
-        scalper._check_order_filled = MagicMock(
-            side_effect=lambda _s, oid: (
-                {"status": "FILLED", "avgPrice": "99", "executedQty": "5"} if oid == filled_id else None
-            )
-        )
-        scalper._place_order = MagicMock(return_value={"avgPrice": "99", "executedQty": "5"})
+        fill = {"status": "FILLED", "avgPrice": "99", "executedQty": "5", "actualOrderId": 77}
+        scalper._check_order_filled = MagicMock(side_effect=lambda _s, oid: fill if oid == filled_id else None)
+        scalper._chaser = MagicMock()
+        scalper._chaser.close_at_market.side_effect = close_result
+        scalper._record_server_fill = MagicMock(side_effect=lambda sym, *_: scalper.strategy.close_position(sym))
         scalper._sync_server_orders()
+        return scalper, pos
 
-        assert "TESTUSDT:LONG" not in scalper.strategy._positions
-        scalper._place_order.assert_called_once()
-        assert scalper._place_order.call_args.args[:3] == ("TESTUSDT", "SELL", 5.0)
+    @pytest.mark.parametrize("filled_id", ["11", "12"])
+    def test_unfilled_exit_is_closed_and_booked_at_the_real_price(self, filled_id):
+        """STOP/TP LIMIT 이 가격을 놓치면 남은 포지션을 닫고 실제 가격으로 기록한다 (규칙 #9)."""
+        scalper, _ = self._sync_with_gap([(5.0, 90.0, "1")], filled_id)
+        scalper.client.futures_cancel_order.assert_called_once_with(symbol="TESTUSDT", orderId=77)
+        assert scalper._chaser.close_at_market.call_args.args[:3] == ("TESTUSDT", "SELL", 5.0)
+        assert scalper._record_server_fill.call_args.args[1] == pytest.approx(90.0)
+
+    def test_position_stays_tracked_when_the_close_fails(self):
+        scalper, pos = self._sync_with_gap([None])
+        scalper._record_server_fill.assert_not_called()
+        assert "TESTUSDT:LONG" in scalper.strategy._positions
+        assert pos["server_sl_order_id"] is None  # 다음 동기화가 SL 을 다시 건다
+        assert "청산도 실패" in str(scalper.discord.send.call_args_list)
+
+    def test_rejected_oversized_close_is_not_taken_for_no_position(self):
+        """취소 전에 LIMIT 이 더 체결돼 수량이 줄었다면, 거절 뒤 남은 수량으로 다시 닫는다."""
+        scalper, _ = self._sync_with_gap(["NO_POSITION", (2.0, 90.0, "1")], quantities=(5.0, 5.0, 2.0))
+        assert [c.args[2] for c in scalper._chaser.close_at_market.call_args_list] == [5.0, 2.0]
+        assert scalper._record_server_fill.call_args.args[1] == pytest.approx((99.0 * 3 + 90.0 * 2) / 5)
+
+    def test_fully_filled_exit_sends_no_order(self):
+        scalper, _ = self._sync_with_gap([], quantities=(0.0,))
+        scalper._chaser.close_at_market.assert_not_called()
+        assert scalper._record_server_fill.call_args.args[1] == 99.0
 
     def test_no_position_response_is_verified(self):
         scalper = _make_vs_scalper()
@@ -297,7 +321,21 @@ class TestBracketConsistency:
         assert pos["notional"] == pytest.approx(1000.0)
         assert pos["server_sl_order_id"] == "21"
         assert pos["server_tp_order_id"] is None
-        assert pos["server_trail_order_id"] is None
+        # 트레일을 다시 걸면 고점을 잃고, 비어 있는 동안 클라이언트 트레일이 즉시 청산한다
+        assert pos["server_trail_order_id"] == "13"
+        scalper._cancel_trail_regular.assert_not_called()
+
+    def test_qty_correction_keeps_a_ratcheted_stop(self):
+        scalper = _make_vs_scalper()
+        pos = _track(scalper)
+        pos.update(trail_active=True, peak_gain=0.06, _trail_sl_ratcheted=0.055)
+        scalper._place_server_stop_loss = MagicMock(return_value="21")
+        scalper._place_algo_order = MagicMock(return_value="22")
+        scalper._cancel_server_stop_loss = MagicMock(return_value=True)
+        scalper._cancel_server_take_profit = MagicMock(return_value=True)
+        scalper._resize_brackets("TESTUSDT:LONG", pos, 10.0)
+        assert pos["server_sl_order_id"] == "22"
+        assert scalper._place_algo_order.call_args.kwargs["trigger_price"] == pytest.approx(105.5)
 
     def test_old_sl_survives_when_resize_fails(self):
         scalper = _make_vs_scalper()
@@ -335,3 +373,55 @@ def test_adopted_position_gets_config_sl_and_survives_sync():
     scalper._sync_server_orders()  # 예전에는 strategy_type="adopted" 로 ValueError
     assert pos["server_sl_order_id"] == "77"
     assert pos["server_trail_order_id"] == "77"
+
+
+# ── 상태를 확정하지 못한 주문 ─────────────────────────────────────────────────
+def test_unresolved_order_is_tracked_until_settled():
+    scalper = _make_vs_scalper()
+    scalper.paper_mode = False
+    exchange = FakeExchange([0.0])
+    exchange.query_error = exchange.cancel_error = requests.exceptions.ReadTimeout()
+    scalper._chaser = LimitOrderChaser(exchange, ChaseConfig(chase_interval_seconds=0))
+    assert scalper._place_order("TESTUSDT", "BUY", 5.0, leverage=5, position_side="LONG") is None
+    assert [o["symbol"] for o in scalper._unresolved_orders] == ["TESTUSDT"]
+    assert "주문 상태 확인 불가" in str(scalper.discord.send.call_args_list)
+
+    scalper._calculate_sizing = MagicMock()
+    assert scalper._open_position("TESTUSDT", 1, [100.0], 1000.0) is False
+    scalper._calculate_sizing.assert_not_called()
+
+    scalper._settle_unresolved_orders()
+    assert scalper._unresolved_orders  # 아직 응답이 없다
+    exchange.query_error = exchange.cancel_error = None
+    scalper._settle_unresolved_orders()
+    assert scalper._unresolved_orders == []
+    assert exchange.orders["1"]["status"] == "CANCELED"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "ambiguous"),
+    [
+        (503, '{"msg": "Service unavailable"}', True),
+        (502, "<html>", True),
+        (503, '{"code": -1008, "msg": "Request throttled"}', False),
+        (400, '{"code": -2019, "msg": "Margin is insufficient"}', False),
+    ],
+)
+def test_server_errors_do_not_count_as_rejections(status, body, ambiguous):
+    from binance.exceptions import BinanceAPIException
+
+    from quantbox.core.limit_chaser import _is_ambiguous_error
+
+    assert _is_ambiguous_error(BinanceAPIException(MagicMock(), status, body)) is ambiguous
+
+
+def test_settling_has_a_time_limit(monkeypatch):
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr("quantbox.core.limit_chaser.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("quantbox.core.limit_chaser.time.sleep", lambda _s: None)
+    exchange = MagicMock()
+    exchange.futures_cancel_order.side_effect = exchange.futures_get_order.side_effect = TimeoutError
+    chaser = LimitOrderChaser(exchange)
+    assert chaser._settle_order("TESTUSDT", 100.0, order_id="1", max_retries=50) is None
+    assert exchange.futures_get_order.call_count <= 2
+    assert chaser.unresolved_ref == {"order_id": "1"}

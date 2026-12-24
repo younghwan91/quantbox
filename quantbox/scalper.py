@@ -226,6 +226,8 @@ class RubberBandScalper(
         self._universe_alerted: bool = False
         # 취소에 실패한 알고 주문: algoId → [symbol, label]. 다음 동기화 때 다시 취소한다.
         self._pending_cancels: dict[str, list[str]] = {}
+        # 체결 여부를 확정하지 못한 주문: {symbol, side, order_id | client_id}. 확정될 때까지 그 심볼은 진입 금지.
+        self._unresolved_orders: list[dict[str, str]] = []
 
         # Symbol info cache (avoid repeated exchange_info calls)
         self._symbol_info_cache: dict[str, dict] = {}
@@ -577,6 +579,7 @@ class RubberBandScalper(
             except Exception as e:
                 logger.debug(f"[{symbol}] InFlight record_pending failed: {e}")
 
+            self._chaser.unresolved_ref = None
             result: ChaseResult = self._chaser.chase_limit_order(
                 symbol=symbol,
                 side=side,
@@ -601,6 +604,9 @@ class RubberBandScalper(
                     self._inflight.confirm(_inflight_key)
             except Exception as e:
                 logger.debug(f"[{symbol}] InFlight confirm failed: {e}")
+
+            if isinstance(self._chaser.unresolved_ref, dict):
+                self._track_unresolved_order(symbol, side, self._chaser.unresolved_ref)
 
             if result.status == ChaseFillStatus.NO_POSITION:
                 logger.warning(f"[{symbol}] NO POSITION on exchange — reduceOnly rejected. Position already closed.")
@@ -664,6 +670,37 @@ class RubberBandScalper(
         except Exception as e:
             logger.error(f"[{symbol}] Order error: {e}")
             return None
+
+    def _track_unresolved_order(self, symbol: str, side: str, ref: dict[str, str]) -> None:
+        """상태를 모르는 주문을 저장하고 알린다. 거래소에 살아 있다가 나중에 체결될 수 있다."""
+        self._unresolved_orders.append({"symbol": symbol, "side": side, **ref})
+        self._save_state()
+        self.discord.send(
+            content=(
+                f"🚨 **[{symbol}] 주문 상태 확인 불가** — {side} {ref}\n"
+                "매 동기화마다 취소를 다시 시도하며, 그동안 이 심볼의 신규 진입을 막습니다. 거래소를 확인해 주세요."
+            )
+        )
+
+    def _settle_unresolved_orders(self) -> None:
+        """상태를 모르던 주문을 다시 취소·조회해 확정한다."""
+        for item in list(self._unresolved_orders):
+            symbol = item["symbol"]
+            settled = self._chaser._settle_order(
+                symbol, 0.0, order_id=item.get("order_id"), client_id=item.get("client_id"), max_retries=1
+            )
+            if settled is None:
+                continue
+            self._unresolved_orders.remove(item)
+            self._save_state()
+            logger.warning(f"[{symbol}] Unresolved order settled: {item} filled={settled[0]}")
+            if settled[0] > 0:
+                self.discord.send(
+                    content=(
+                        f"⚠️ **[{symbol}] 확인되지 않던 주문이 {settled[0]}개 체결돼 있었습니다** ({item['side']}). "
+                        "추적되지 않는 포지션이면 `!adopt` 또는 `!close-orphan` 으로 처리해 주세요."
+                    )
+                )
 
     def _round_qty(self, qty: float, symbol: str) -> float:
         """Round quantity to exchange step_size."""
@@ -1537,6 +1574,7 @@ class RubberBandScalper(
             "last_restart_at": self._last_restart_at,
             "last_full_reconcile_at": self._last_full_reconcile_at,
             "pending_cancels": self._pending_cancels,
+            "unresolved_orders": self._unresolved_orders,
         }
         # v14.0: Persist MA cluster cooldown for crash recovery.
         # Without this, a restart during an active cluster episode would
@@ -1758,6 +1796,7 @@ class RubberBandScalper(
             self._daily_loss_date = state.get("daily_loss_date", "")
 
         self._pending_cancels = dict(state.get("pending_cancels", {}))
+        self._unresolved_orders = list(state.get("unresolved_orders", []))
 
         # Restore restart tracking
         self._restart_count = state.get("restart_count", 0)

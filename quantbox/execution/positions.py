@@ -573,6 +573,10 @@ class PositionMixin:
         Returns:
             True if position was opened.
         """
+        if any(o["symbol"] == symbol for o in self._unresolved_orders):
+            logger.warning(f"[{symbol}] Entry skipped — an earlier order is still unresolved")
+            return False
+
         sizing = self._calculate_sizing(symbol, signal, close_prices, balance)
         if sizing is None:
             return False
@@ -1305,13 +1309,17 @@ class PositionMixin:
                         f"[{api_symbol}] {context} — {residual} {api_symbol} "
                         f"{pos_side} still on exchange. Force-closing."
                     )
-                    self._place_order(
+                    closed = self._place_order(
                         api_symbol,
                         close_side,
                         residual,
                         reduce_only=reduce_only,
                         position_side=pos_side,
                     )
+                    if closed is None:
+                        self.discord.send(
+                            content=f"🚨 **[{api_symbol}] 잔량 {residual} 청산 실패** ({context}) — SL 이 없습니다. 거래소를 확인해 주세요."
+                        )
         except Exception as _e:
             logger.error(f"[{api_symbol}] {context} check failed: {_e}")
 

@@ -396,8 +396,11 @@ class BracketMixin:
         """포지션 수량이 보정된 뒤 브라켓 수량을 맞춘다.
 
         새 SL 을 먼저 걸고 옛 SL 을 취소해 보호 공백을 만들지 않는다. 새 SL 을 걸지 못하면
-        옛 SL 을 그대로 둔다. TP/트레일은 취소하고 ID 를 비워 다음 동기화의 브라켓 복구가
+        옛 SL 을 그대로 둔다. TP 는 취소하고 ID 를 비워 다음 동기화의 브라켓 복구가
         보정된 수량으로 다시 걸게 한다.
+
+        트레일은 그대로 둔다. 다시 걸면 지금까지의 고점을 잃고, 비어 있는 동안에는 클라이언트
+        트레일이 즉시 청산할 수 있다. 수량이 모자라면 체결 뒤 잔량 확인이 나머지를 닫는다.
 
         Args:
             symbol: Position key (may be compound).
@@ -432,10 +435,10 @@ class BracketMixin:
         tp_oid = pos.get("server_tp_order_id")
         if tp_oid and self._cancel_server_take_profit(api_sym, tp_oid):
             pos["server_tp_order_id"] = None
-        trail_oid = pos.get("server_trail_order_id")
-        if trail_oid and self._cancel_trail_regular(api_sym, str(trail_oid)):
-            pos["server_trail_order_id"] = None
         self._save_state()
+        # 끌어올려 둔 SL 이 있었다면 원래 손절선으로 되돌아가지 않게 다시 올린다
+        if pos.pop("_trail_sl_ratcheted", None) is not None:
+            self._ratchet_trail_sl(symbol, pos)
         logger.info(f"[{symbol}] Brackets resized to qty={quantity:.6f}")
 
     # ── Server-Side Trailing Stop (TRAILING_STOP_MARKET) ──────────────────
@@ -736,6 +739,7 @@ class BracketMixin:
                     "executedQty": str(fill_qty),
                     "status": "FILLED",
                     "algoId": order_id,
+                    "actualOrderId": resp.get("actualOrderId"),
                 }
 
             # v12.3.1: Detect externally cancelled/expired orders.

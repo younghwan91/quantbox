@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from quantbox.core.rate_limiter import RateLimiter
     from quantbox.core.trade_journal import TradeJournal
+    from quantbox.core.limit_chaser import LimitOrderChaser
     from quantbox.execution.algo_api import AlgoApiClient
     from quantbox.execution.recon_journal import ReconJournal
     from quantbox.execution.risk_guard import RiskGuard
@@ -64,6 +65,7 @@ class ScalperProtocol(Protocol):
     """binance.client.Client instance."""
 
     _algo_api: AlgoApiClient
+    _chaser: LimitOrderChaser
     """Algo Order API client (wraps _request_futures_api)."""
 
     config: VolStraddleConfig
@@ -95,6 +97,7 @@ class ScalperProtocol(Protocol):
     # ── Session control ───────────────────────────────────────────────────
     _paused: bool
     _pending_cancels: dict[str, list[str]]
+    _unresolved_orders: list[dict[str, str]]
     _rate_limiter: RateLimiter | None
     _drawdown_halt: bool
     _stop_requested: bool
@@ -236,6 +239,10 @@ class ScalperProtocol(Protocol):
 
     def _retry_pending_cancels(self, open_ids: set[str] | None) -> None: ...
 
+    def _settle_unresolved_orders(self) -> None: ...
+
+    def _close_unfilled_exit(self, sym: str, pos: dict, id_key: str, filled: dict) -> float | None: ...
+
     def _cancel_server_stop_loss(self, symbol: str, order_id: str) -> bool:
         """Cancel a server-side SL algo order. Returns True on success or benign error."""
         ...
@@ -288,6 +295,8 @@ class ScalperProtocol(Protocol):
     def _cancel_trail_regular(self, symbol: str, order_id: str) -> bool:
         """Cancel a trail order. Delegates to Algo API. Returns True on success."""
         ...
+
+    def _ratchet_trail_sl(self, symbol: str, pos: dict) -> None: ...
 
     def _resize_brackets(self, symbol: str, pos: dict, quantity: float) -> None:
         """Re-place the SL for a corrected quantity and clear TP/trail for bracket repair."""
