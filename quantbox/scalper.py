@@ -322,10 +322,10 @@ class RubberBandScalper(
         if self._rate_limiter is None or self._rate_limiter.note_error(error) is not True:
             return
         wait_s = self._rate_limiter.limited_for_s
-        logger.critical(f"Binance rate limit — kline requests paused for {wait_s:.0f}s")
+        logger.critical(f"Binance rate limit — entry scans paused for {wait_s:.0f}s")
         self.discord.send(
             content=(
-                f"⛔ **바이낸스 요청 한도 초과** — {wait_s / 60:.0f}분 동안 시세 조회와 신규 진입을 멈춥니다. "
+                f"⛔ **바이낸스 요청 한도 초과** — {wait_s / 60:.0f}분 동안 신규 진입을 멈춥니다. "
                 "기존 포지션은 서버 SL/TP가 지킵니다."
             )
         )
@@ -957,6 +957,26 @@ class RubberBandScalper(
             logger.warning("⛔ Safe mode — skipping new entries this cycle")
             return
 
+        # T1-4: Block new entries when balance is stale (API failure).
+        # G7 보다 먼저 본다: 한도가 잔고의 비율이라, 잔고를 0 으로 읽으면 작은 손실에도 자정까지 막힌다.
+        if not getattr(self, "_balance_fetch_ok", True):
+            logger.warning(
+                f"T1-4 Balance fetch FAILED — skipping new entries this cycle "
+                f"(using {'stale $' + str(round(balance, 2)) if balance > 0 else 'NO DATA'})"
+            )
+            if not getattr(self, "_balance_alert_sent", False):
+                self.discord.send(
+                    content=(
+                        f"⚠️ **잔고 조회 실패** — 이번 사이클 신규 진입 차단. "
+                        f"{'최종 잔고 $' + str(round(balance, 2)) + ' 사용 중' if balance > 0 else '잔고 불명 (0)'}. "
+                        f"거래소 API 확인 요망."
+                    )
+                )
+                self._balance_alert_sent = True
+            return
+
+        self._balance_alert_sent = False  # Reset alert flag on recovery
+
         # ── G7: Daily Loss Circuit Breaker ──
         if self.vs_config.daily_loss_limit_pct > 0:
             today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -991,24 +1011,11 @@ class RubberBandScalper(
                 logger.info(f"G7 DailyBreaker active: today PnL=${self._daily_realized_pnl:.2f}. Skipping new entries.")
                 return
 
-        # T1-4: Block new entries when balance is stale (API failure).
-        if not getattr(self, "_balance_fetch_ok", True):
-            logger.warning(
-                f"T1-4 Balance fetch FAILED — skipping new entries this cycle "
-                f"(using {'stale $' + str(round(balance, 2)) if balance > 0 else 'NO DATA'})"
-            )
-            if not getattr(self, "_balance_alert_sent", False):
-                self.discord.send(
-                    content=(
-                        f"⚠️ **잔고 조회 실패** — 이번 사이클 신규 진입 차단. "
-                        f"{'최종 잔고 $' + str(round(balance, 2)) + ' 사용 중' if balance > 0 else '잔고 불명 (0)'}. "
-                        f"거래소 API 확인 요망."
-                    )
-                )
-                self._balance_alert_sent = True
+        # 스캔은 심볼당 2회씩 조회한다. 보유 포지션 관리에 쓰는 조회는 막지 않는다.
+        if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
+            logger.warning("⛔ Binance rate limit — skipping new entries this cycle")
             return
 
-        self._balance_alert_sent = False  # Reset alert flag on recovery
         available_slots = self._cfg.max_concurrent - self.strategy.n_active
         if available_slots > 0:
             self._scan_entries(symbols, btc_close, balance, available_slots, btc_close_4h=btc_close_4h)
@@ -1088,6 +1095,8 @@ class RubberBandScalper(
         n_bars_4h = 300 if _need_4h_extended else 100
 
         def _download_sym(sym: str) -> tuple:
+            if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
+                return sym, None, None  # 스캔 도중 한도에 걸렸다
             r15 = self.download_klines(sym, n_bars, full=True)
             r4h = self.download_klines(sym, n_bars_4h, interval="4h", full=True)
             return sym, r15, r4h

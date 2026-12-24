@@ -100,7 +100,7 @@ def test_failed_cancel_is_retried_and_survives_a_restart() -> None:
     restarted = _scalper()
     restarted._load_state()
     restarted._algo_api = MagicMock()
-    restarted._algo_api.list_open_orders.return_value = []
+    restarted._algo_api.list_open_orders.return_value = [{"algoId": 123}]
     restarted._sync_server_orders()
     restarted._algo_api.cancel_order.assert_called_once_with(123)
     assert restarted._pending_cancels == {}
@@ -111,8 +111,31 @@ def test_an_order_in_use_again_is_not_cancelled() -> None:
     _open(s, server_sl_order_id="123")
     s._pending_cancels = {"123": ["TESTUSDT", "stop-loss"]}
     s._algo_api = MagicMock()
-    s._retry_pending_cancels()
+    s._retry_pending_cancels({"123"})
     s._algo_api.cancel_order.assert_not_called()
+
+
+def test_the_only_remaining_stop_is_never_cancelled() -> None:
+    s = _scalper()
+    _open(s, server_sl_order_id=None)
+    s._pending_cancels = {"123": ["TESTUSDT", "stop-loss"]}
+    s._algo_api = MagicMock()
+    s._retry_pending_cancels({"123"})
+    s._algo_api.cancel_order.assert_not_called()
+    assert "123" in s._pending_cancels  # 새 SL 이 놓인 뒤 다시 시도한다
+
+
+def test_orders_gone_from_the_exchange_are_forgotten() -> None:
+    s = _scalper()
+    s._pending_cancels = {"123": ["TESTUSDT", "stop-loss"]}
+    s._algo_api = MagicMock()
+    s._retry_pending_cancels(None)  # 목록을 못 읽었으면 판단하지 않고 취소를 시도한다
+    s._algo_api.cancel_order.assert_called_once_with(123)
+    s._pending_cancels = {"123": ["TESTUSDT", "stop-loss"]}
+    s._algo_api.reset_mock()
+    s._retry_pending_cancels(set())
+    s._algo_api.cancel_order.assert_not_called()
+    assert s._pending_cancels == {}
 
 
 # ── 요청 한도 ────────────────────────────────────────────────────────────────
@@ -148,13 +171,54 @@ def test_a_long_ban_never_freezes_the_main_loop() -> None:
     assert sleep.call_args.args[0] <= limiter.max_backoff_s
 
 
-def test_klines_stop_during_a_ban_and_the_user_is_told_once() -> None:
+def _rate_limited() -> Exception:
+    error = RuntimeError("APIError(code=-1003): Too many requests")
+    error.code = -1003
+    return error
+
+
+def test_a_rate_limit_pauses_entries_but_not_open_positions() -> None:
     s = _scalper()
-    s.client.futures_klines.side_effect = RuntimeError("APIError(code=-1003): Too many requests")
-    for _ in range(5):
-        assert s.download_klines("BTCUSDT") is None
-    assert s.client.futures_klines.call_count == 1
+    s._balance_fetch_ok = True
+    s._scan_entries = MagicMock()
+    s._note_api_error(_rate_limited())
+    s._note_api_error(_rate_limited())
     assert _sent(s).count("요청 한도 초과") == 1
+    s._scan_entry_opportunities(["TESTUSDT"], None, 1000.0, None)
+    s._scan_entries.assert_not_called()
+
+    s.client.futures_klines.return_value = [[0, 1, 1, 1, 1, 1, 0, 0, 0, 1]] * 3
+    assert s.download_klines("TESTUSDT", 2) is not None
+
+
+def test_a_rate_limit_during_a_drawdown_halt_keeps_winners() -> None:
+    s = _scalper()
+    _open(s, entry_price=100.0)
+    s._drawdown_halt = True
+    s._check_risk_limits = MagicMock(return_value=True)
+    s._reconcile_positions = MagicMock()
+    s._close_position = MagicMock()
+    s._high_water_mark = 2000.0
+    s.client.futures_klines.return_value = [[0, 110, 110, 110, 110, 1, 0, 0, 0, 1]] * 3
+    s._note_api_error(_rate_limited())
+    s._check_risk_and_halt(1000.0)
+    s._close_position.assert_not_called()
+
+
+def test_digits_in_a_network_error_are_not_a_rate_limit() -> None:
+    s = _scalper()
+    s._note_api_error(ConnectionError("GET /fapi/v2/balance?timestamp=1700429000000&signature=ab429cd"))
+    assert not s._rate_limiter.is_limited
+
+
+def test_unknown_balance_does_not_trip_the_daily_loss_limit() -> None:
+    from datetime import datetime, timezone
+
+    s = _scalper()
+    s._balance_fetch_ok = False
+    s._trade_history = [{"time": datetime.now(timezone.utc).isoformat(), "pnl_usd": -0.5}]
+    s._scan_entry_opportunities(["TESTUSDT"], None, 0.0, None)
+    assert not s._daily_loss_blocked
 
 
 # ── 알림 ─────────────────────────────────────────────────────────────────────

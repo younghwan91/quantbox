@@ -84,6 +84,10 @@ def test_universe_refresh_updates_exchange_filters() -> None:
     assert s.get_symbol_info("TESTUSDT")["tick_size"] == 0.1
     assert s.get_symbol_info("TESTUSDT")["max_notional"] == 5000.0  # 한 번의 실패가 영구히 남지 않는다
 
+    s.client.futures_leverage_bracket.side_effect = RuntimeError("일시 오류")
+    s.get_trading_symbols()
+    assert s.get_symbol_info("TESTUSDT")["max_notional"] == 5000.0  # 갱신에 실패하면 알던 값을 쓴다
+
 
 @pytest.mark.parametrize(("retry_after", "posts"), [(0.5, 2), (600, 1)])
 def test_discord_rate_limit_does_not_block_trading(tmp_path, retry_after: float, posts: int) -> None:
