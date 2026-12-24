@@ -900,6 +900,11 @@ class RubberBandScalper(
         if risk_blocked:
             return
 
+        # Safe mode 는 한 사이클이 오류 없이 끝나면 run() 이 해제한다.
+        if self._safe_mode:
+            logger.warning("⛔ Safe mode — skipping new entries this cycle")
+            return
+
         # ── G7: Daily Loss Circuit Breaker ──
         if self.vs_config.daily_loss_limit_pct > 0:
             today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")

@@ -71,7 +71,7 @@
 | 조건 | 기준 |
 |------|------|
 | 🔴 Hard SL | 진입가 ±**2.0%** (`ma_cluster_sl=0.02`) |
-| 🟡 Trail Stop | 고점 대비 **0.5%** 하락 (`ma_cluster_trail_distance=0.005`, 활성화: +**1.0%** `ma_cluster_trail_activate=0.01`) |
+| ⚪ Trail Stop | **사용 안 함** (`ma_cluster_trail_enabled=False`). 켜면 고점 대비 0.5% 하락, +1.0%부터 활성화 |
 | 🟢 Hard TP | ±**8.0%** (`ma_cluster_tp=0.08`, safety cap) |
 | ⏱ Max Hold | **6 bars** (4h 기준 **24h**, `ma_cluster_max_hold_4h=6`) |
 
