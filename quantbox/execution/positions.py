@@ -113,7 +113,7 @@ class PositionMixin:
         notional = per_slot_capital * leverage
         logger.info(
             f"[{symbol}] {strategy_type}: risk-based leverage={leverage:.1f}x "
-            f"(risk={vs.risk_per_trade * 100:.0f}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
+            f"(risk={vs.risk_per_trade * 100:g}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
         )
 
         # ── R34 CW-Tier Conviction Sizing (VR only) ──
