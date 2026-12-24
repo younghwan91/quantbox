@@ -148,6 +148,10 @@ class ScalperProtocol(Protocol):
         """Return cached symbol metadata (step_size, tick_size, max_notional …)."""
         ...
 
+    def _cache_symbol_filters(self, info: dict[str, Any]) -> None:
+        """Store precision and filters from exchangeInfo in the symbol cache."""
+        ...
+
     def _preload_max_notional(self) -> None:
         """Bulk-preload max_notional for all symbols at session start."""
         ...

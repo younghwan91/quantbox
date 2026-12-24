@@ -31,6 +31,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any
@@ -100,18 +101,28 @@ class TradingBot(discord.Client):
         command_queue: 메인 스레드로 명령을 전달하는 큐.
         channel_id: 명령을 수신할 Discord 채널 ID.
         allowed_user_ids: 명령을 내릴 수 있는 사용자 ID. 비어 있으면 채널의 모든 사람.
+        on_connected: 접속에 성공할 때마다 부른다.
     """
 
-    def __init__(self, command_queue: queue.Queue, channel_id: int, allowed_user_ids: frozenset[int] = frozenset()):
+    def __init__(
+        self,
+        command_queue: queue.Queue,
+        channel_id: int,
+        allowed_user_ids: frozenset[int] = frozenset(),
+        on_connected: Callable[[], None] | None = None,
+    ):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.command_queue = command_queue
         self.channel_id = channel_id
         self.allowed_user_ids = allowed_user_ids
+        self._on_connected = on_connected
 
     async def on_ready(self):
         logger.info(f"Discord Bot connected as {self.user}")
+        if self._on_connected is not None:
+            self._on_connected()
         channel = self.get_channel(self.channel_id)
         if channel:
             await channel.send("🟢 **QuantBox Bot 연결됨** — `!help`로 명령어 확인")
@@ -288,6 +299,7 @@ class DiscordBotRunner:
             command_queue=self.command_queue,
             channel_id=self.channel_id,
             allowed_user_ids=self.allowed_user_ids,
+            on_connected=self.reset_reconnect_count,  # 몇 주에 걸친 끊김이 쌓여 포기하지 않게 한다
         )
 
         try:
