@@ -131,3 +131,18 @@ def test_fill_lookup_uses_only_the_orders_own_trades(order, trades, expected) ->
     s.client.futures_account_trades.return_value = trades
     fill = s._lookup_actual_fill("TESTUSDT", order)
     assert (fill and (fill["price"], fill["qty"])) == expected
+
+
+def test_split_fills_without_an_order_id_are_added_up() -> None:
+    s = _scalper()
+    s.paper_mode = False
+    common = {"side": "SELL", "positionSide": "LONG", "realizedPnl": "1", "time": 2}
+    s.client.futures_account_trades.return_value = [
+        {**common, "orderId": 1, "qty": "1.0", "price": "90", "time": 0},  # 알고 주문보다 먼저 난 체결
+        {**common, "orderId": 2, "qty": "0.6", "price": "105"},
+        {**common, "orderId": 2, "qty": "0.4", "price": "110"},
+    ]
+    fill = s._lookup_actual_fill(
+        "TESTUSDT", {"side": "SELL", "positionSide": "LONG", "quantity": "1.0", "createTime": 1}
+    )
+    assert fill == {"price": 107.0, "qty": 1.0}

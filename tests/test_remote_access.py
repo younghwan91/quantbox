@@ -79,3 +79,33 @@ def test_dashboard_listens_on_localhost_by_default() -> None:
     script = (Path(__file__).resolve().parents[1] / "scripts" / "start_dashboard.sh").read_text()
     assert 'HOST="${DASHBOARD_HOST:-127.0.0.1}"' in script
     assert '--server.address "$HOST"' in script
+
+
+def test_the_allowlist_reaches_the_bot() -> None:
+    """설정 → 스캘퍼 → 실행기 → 봇. 한 곳만 끊겨도 채널 전체가 명령할 수 있게 된다."""
+    from unittest.mock import MagicMock, patch
+
+    from quantbox.notifications.bot import DiscordBotRunner
+
+    settings = MagicMock(discord_allowed_users=frozenset({7}), discord_channel_id=1, discord_bot_token="t")
+    settings.paper_balance = 1000.0
+    with (
+        patch("quantbox.scalper.get_settings", return_value=settings),
+        patch("quantbox.scalper.Client"),
+        patch("quantbox.scalper.DiscordNotifier"),
+        patch("quantbox.scalper.DiscordBotRunner") as runner,
+    ):
+        from quantbox.scalper import RubberBandScalper
+
+        RubberBandScalper(paper_mode=True, strategy_name="vol_straddle")
+    assert runner.call_args.kwargs["allowed_user_ids"] == {7}
+
+    real = DiscordBotRunner(token="t", channel_id=1, allowed_user_ids=frozenset({7}))
+    with patch("quantbox.notifications.bot.TradingBot", side_effect=RuntimeError) as bot:
+        try:
+            real._run_event_loop()
+        except RuntimeError:
+            pass
+        real._loop.close()
+    assert bot.call_args.kwargs["allowed_user_ids"] == {7}
+    assert bot.call_args.kwargs["on_connected"] == real.reset_reconnect_count

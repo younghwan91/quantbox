@@ -66,6 +66,7 @@ class DataMixin:
 
     def _cache_symbol_filters(self: "ScalperProtocol", info: dict[str, Any]) -> None:
         """거래소 정보의 정밀도·필터를 심볼 캐시에 넣고 max_notional 을 다시 받는다."""
+        old_caps = {sym: c["max_notional"] for sym, c in self._symbol_info_cache.items() if c.get("max_notional")}
         for sym_info in info["symbols"]:
             result: dict[str, Any] = {
                 "quantity_precision": sym_info["quantityPrecision"],
@@ -82,6 +83,9 @@ class DataMixin:
             self._symbol_info_cache[sym_info["symbol"]] = result
         # 1 API call covers all 800+ symbols at once.
         self._preload_max_notional()
+        for sym, cap in old_caps.items():  # 조회에 실패하면 알던 상한을 유지한다
+            if sym in self._symbol_info_cache:
+                self._symbol_info_cache[sym].setdefault("max_notional", cap)
 
     def _preload_max_notional(self: "ScalperProtocol") -> None:
         """Bulk-load max_notional for all symbols from Binance leverage brackets.
@@ -176,9 +180,6 @@ class DataMixin:
             Array of close prices (default), or (close, high, low, volume,
             taker_buy) tuple if full=True, or None on failure.
         """
-        # 요청 한도에 걸린 동안 시세를 계속 조회하면 차단이 길어진다
-        if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
-            return None
         try:
             klines = self.client.futures_klines(
                 symbol=symbol,

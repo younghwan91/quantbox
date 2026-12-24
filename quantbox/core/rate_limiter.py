@@ -153,9 +153,10 @@ class RateLimiter:
         Returns:
             True if this error starts a new limited period.
         """
-        limited, retry_after_s = self.parse_rate_limit_error(str(error))
-        if not limited and getattr(error, "status_code", None) not in (418, 429):
+        # 문구로 판정하지 않는다: 네트워크 오류 문구에는 서명된 URL 이 들어 있어 "429" 가 우연히 나온다
+        if getattr(error, "status_code", None) not in (418, 429) and getattr(error, "code", None) != -1003:
             return False
+        _, retry_after_s = self.parse_rate_limit_error(str(error))
         was_limited = self.is_limited
         until = time.monotonic() + (retry_after_s or self.max_backoff_s)
         self._limited_until = max(self._limited_until, until)

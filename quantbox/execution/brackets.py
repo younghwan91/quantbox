@@ -357,17 +357,23 @@ class BracketMixin:
         self._pending_cancels[order_id] = [symbol, label]
         return False
 
-    def _retry_pending_cancels(self: "ScalperProtocol") -> None:
-        """Retry cancels that failed earlier, except for orders a position uses again."""
+    def _retry_pending_cancels(self: "ScalperProtocol", open_ids: set[str] | None) -> None:
+        """Retry cancels that failed earlier.
+
+        Args:
+            open_ids: 거래소에 열려 있는 알고 주문 ID. 조회에 실패했으면 None.
+        """
+        positions = self.strategy.active_positions
         in_use = {
             str(pos.get(key))
-            for pos in self.strategy.active_positions.values()
+            for pos in positions.values()
             for key in ("server_sl_order_id", "server_tp_order_id", "server_trail_order_id")
         }
+        without_sl = {to_api_symbol(key, pos) for key, pos in positions.items() if not pos.get("server_sl_order_id")}
         for order_id, (symbol, label) in list(self._pending_cancels.items()):
-            if order_id in in_use:
-                self._pending_cancels.pop(order_id)
-            else:
+            if order_id in in_use or (open_ids is not None and order_id not in open_ids):
+                self._pending_cancels.pop(order_id)  # 다시 쓰는 주문이거나 이미 없는 주문
+            elif symbol not in without_sl:
                 self._cancel_server_order(symbol, order_id, label)
 
     def _cancel_server_stop_loss(self: "ScalperProtocol", symbol: str, order_id: str) -> bool:
@@ -595,15 +601,20 @@ class BracketMixin:
             else:
                 expected = float(order.get("actualQty") or order.get("quantity") or 0)
                 created = int(order.get("createTime") or 0)
-                fills = [
-                    t
-                    for t in trades
-                    if float(t.get("realizedPnl", "0")) != 0
-                    and abs(float(t.get("qty", "0")) - expected) <= expected * 0.05
-                    and t.get("side", order.get("side")) == order.get("side")
-                    and t.get("positionSide", order.get("positionSide")) == order.get("positionSide")
-                    and int(t.get("time") or 0) >= created
-                ][-1:]
+                by_order: dict[str, list[dict]] = {}
+                for t in trades:
+                    if (
+                        float(t.get("realizedPnl", "0")) != 0
+                        and t.get("side", order.get("side")) == order.get("side")
+                        and t.get("positionSide", order.get("positionSide")) == order.get("positionSide")
+                        and int(t.get("time") or 0) >= created
+                    ):
+                        by_order.setdefault(str(t.get("orderId")), []).append(t)
+                # 한 주문이 여러 체결로 나뉠 수 있으므로 주문별 합으로 비교하고, 가장 최근 것을 쓴다
+                matches = [
+                    g for g in by_order.values() if abs(sum(float(t["qty"]) for t in g) - expected) <= expected * 0.05
+                ]
+                fills = matches[-1] if matches else []
             qty = sum(float(t["qty"]) for t in fills)
             if qty > 0:
                 return {"price": sum(float(t["price"]) * float(t["qty"]) for t in fills) / qty, "qty": qty}
