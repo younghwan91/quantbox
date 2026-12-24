@@ -97,13 +97,16 @@ class DiscordNotifier:
                 time.sleep(retry_after)
                 r = requests.post(self.webhook_url, json=data, timeout=5)
 
-            return r.status_code == 204
+            if r.status_code == 204:
+                return True
+            logger.warning(f"Discord notification rejected: HTTP {r.status_code}")
         except Exception as e:
             # requests 예외 문구에는 토큰이 든 웹훅 URL 이 통째로 들어간다
             logger.warning(f"Discord notification failed: {type(e).__name__}")
-            if embed is not None and self._fallback_enabled:
-                self._write_fallback(embed)
-            return False
+        # 텍스트 알림(SAFE MODE, DRAWDOWN HALT 등)도 사라지지 않게 남긴다
+        if self._fallback_enabled:
+            self._write_fallback(embed if embed is not None else {"title": content, "color": COLOR_YELLOW})
+        return False
 
     def _write_fallback(self, embed: dict) -> None:
         """Write a failed Discord embed to the fallback JSONL file.

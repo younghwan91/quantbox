@@ -15,7 +15,7 @@ from quantbox.core.divergence_monitor import DivergenceAlert, DivergenceMonitor
 
 
 def _stats(n: int, wr: float, pf: float) -> dict:
-    return {"n_trades": n, "win_rate": wr, "profit_factor": pf}
+    return {"n": n, "wr": wr, "profit_factor": pf}
 
 
 def _monitor(tmp_path: Path, **kwargs) -> DivergenceMonitor:
@@ -240,7 +240,7 @@ class TestEVDriftCheck:
     """EV (basis points per trade) sign check — negative EV = no edge."""
 
     def _stats_ev(self, n: int, wr: float, pf: float, ev_bp: float | None = None) -> dict:
-        d = {"n_trades": n, "win_rate": wr, "profit_factor": pf}
+        d = {"n": n, "wr": wr, "profit_factor": pf}
         if ev_bp is not None:
             d["ev_bp"] = ev_bp
         return d

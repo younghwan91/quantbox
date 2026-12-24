@@ -170,6 +170,9 @@ class DataMixin:
             Array of close prices (default), or (close, high, low, volume,
             taker_buy) tuple if full=True, or None on failure.
         """
+        # 요청 한도에 걸린 동안 시세를 계속 조회하면 차단이 길어진다
+        if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
+            return None
         try:
             klines = self.client.futures_klines(
                 symbol=symbol,
@@ -195,4 +198,5 @@ class DataMixin:
             return close
         except Exception as e:
             logger.error(f"Klines fetch failed for {symbol} ({interval}): {e}")
+            self._note_api_error(e)
             return None

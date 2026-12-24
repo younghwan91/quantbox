@@ -33,6 +33,7 @@ SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 def _make_scalper(balance: float = 1000.0) -> object:
     """Build a fully-mocked VolStraddle scalper ready for _cycle() tests."""
     s = _build_vs_scalper(balance=balance)
+    s._balance_fetch_ok = True
     # Silence network calls
     s._save_state = MagicMock()
     s._sync_server_orders = MagicMock()

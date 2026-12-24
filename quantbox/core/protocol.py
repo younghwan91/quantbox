@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from binance.client import Client as BinanceClient
 
+    from quantbox.core.rate_limiter import RateLimiter
     from quantbox.core.trade_journal import TradeJournal
     from quantbox.execution.algo_api import AlgoApiClient
     from quantbox.execution.recon_journal import ReconJournal
@@ -93,6 +94,8 @@ class ScalperProtocol(Protocol):
 
     # ── Session control ───────────────────────────────────────────────────
     _paused: bool
+    _pending_cancels: dict[str, list[str]]
+    _rate_limiter: RateLimiter | None
     _drawdown_halt: bool
     _stop_requested: bool
     _cycle_count: int
@@ -224,6 +227,10 @@ class ScalperProtocol(Protocol):
     ) -> str | None:
         """Place server-side TP algo order; return algo order ID or None."""
         ...
+
+    def _note_api_error(self, error: Exception) -> None: ...
+
+    def _retry_pending_cancels(self) -> None: ...
 
     def _cancel_server_stop_loss(self, symbol: str, order_id: str) -> bool:
         """Cancel a server-side SL algo order. Returns True on success or benign error."""

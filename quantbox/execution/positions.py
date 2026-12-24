@@ -1142,6 +1142,13 @@ class PositionMixin:
                     current_price,
                 )
 
+            if not pos.get("_close_failed_alerted"):
+                pos["_close_failed_alerted"] = True
+                sl_note = "서버 SL 유지" if pos.get("server_sl_order_id") else "⚠️ 서버 SL 없음"
+                self.discord.send(
+                    content=f"🚨 **[{symbol}] 청산 실패** ({reason}) — {sl_note}. 매 사이클 다시 시도합니다."
+                )
+
             return False
 
         # ── Successful close — NOW remove from state ──

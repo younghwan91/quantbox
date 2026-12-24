@@ -222,6 +222,11 @@ class RubberBandScalper(
         # Process stability: consecutive error tracking and safe mode
         self._consecutive_errors: int = 0
         self._safe_mode: bool = False  # True = skip new entries, only manage existing
+        self._balance_fetch_ok: bool = False
+        self._restart_reconcile_pending: bool = False  # 시작 시 API 불통으로 건너뛴 재조정
+        self._universe_alerted: bool = False
+        # 취소에 실패한 알고 주문: algoId → [symbol, label]. 다음 동기화 때 다시 취소한다.
+        self._pending_cancels: dict[str, list[str]] = {}
 
         # Symbol info cache (avoid repeated exchange_info calls)
         self._symbol_info_cache: dict[str, dict] = {}
@@ -301,6 +306,7 @@ class RubberBandScalper(
                     return val
         except Exception as e:
             logger.error(f"Balance fetch failed: {e}")
+            self._note_api_error(e)
         # T1-4: Mark stale — callers will block new entries on this flag
         self._balance_fetch_ok = False
         # v12.5.1: Return last known balance instead of 0.0 to prevent
@@ -310,6 +316,43 @@ class RubberBandScalper(
             return self._last_known_balance
         logger.critical("Balance fetch failed and no fallback available — new entries will be blocked")
         return 0.0
+
+    def _note_api_error(self, error: Exception) -> None:
+        """요청 한도 초과 응답이면 기억하고 처음 한 번만 알린다."""
+        if self._rate_limiter is None or self._rate_limiter.note_error(error) is not True:
+            return
+        wait_s = self._rate_limiter.limited_for_s
+        logger.critical(f"Binance rate limit — kline requests paused for {wait_s:.0f}s")
+        self.discord.send(
+            content=(
+                f"⛔ **바이낸스 요청 한도 초과** — {wait_s / 60:.0f}분 동안 시세 조회와 신규 진입을 멈춥니다. "
+                "기존 포지션은 서버 SL/TP가 지킵니다."
+            )
+        )
+
+    def _refresh_universe(self) -> list[str] | None:
+        """심볼 목록을 새로 받는다. 실패하면 None — 호출자는 쓰던 목록을 유지한다."""
+        symbols = self.get_trading_symbols()
+        if symbols:
+            self._universe_alerted = False
+            return symbols
+        if not self._universe_alerted:
+            self._universe_alerted = True
+            self.discord.send(content="⚠️ **심볼 목록 갱신 실패** — 다음 사이클에 다시 시도합니다.")
+        return None
+
+    def _leave_safe_mode_if_healthy(self) -> None:
+        """잔고 조회까지 성공한 사이클 뒤에만 safe mode 를 푼다.
+
+        사이클은 API 오류를 대부분 삼키므로, 예외 없이 끝났다는 것만으로는 복구가 아니다.
+        """
+        if not self._safe_mode or not self._balance_fetch_ok:
+            return
+        self._safe_mode = False
+        logger.info("Safe mode deactivated: cycle completed and balance readable")
+        if self._restart_reconcile_pending:
+            self._restart_reconcile_pending = False
+            self._post_restart_reconcile()
 
     def _get_cycle_balance(self) -> float:
         """사이클당 1회 balance API 호출 캐시 — 중복 API 호출 방지."""
@@ -599,7 +642,7 @@ class RubberBandScalper(
                     if is_rate:
                         backoff = self._rate_limiter.record_failure(retry)
                         logger.warning(f"[{symbol}] Rate limit hit — backing off {backoff:.1f}s")
-                        time.sleep(backoff)
+                        time.sleep(min(backoff, self._rate_limiter.max_backoff_s))
             except Exception as e:
                 logger.warning(f"[{symbol}] RateLimiter failure detection failed: {e}")
             logger.error(f"[{symbol}] Order error: {e}")
@@ -1289,6 +1332,7 @@ class RubberBandScalper(
         if not api_ok:
             logger.critical("API connectivity gate FAILED after 3 retries. Entering safe mode.")
             self._safe_mode = True
+            self._restart_reconcile_pending = True
             self.discord.send(content="🚨 **API 연결 실패** — 3회 재시도 후 실패. Safe mode 진입. 신규 진입 중단.")
             return
 
@@ -1464,6 +1508,7 @@ class RubberBandScalper(
             "restart_count": self._restart_count,
             "last_restart_at": self._last_restart_at,
             "last_full_reconcile_at": self._last_full_reconcile_at,
+            "pending_cancels": self._pending_cancels,
         }
         # v14.0: Persist MA cluster cooldown for crash recovery.
         # Without this, a restart during an active cluster episode would
@@ -1683,6 +1728,8 @@ class RubberBandScalper(
             self._daily_loss_blocked = state.get("daily_loss_blocked", False)
             self._daily_realized_pnl = state.get("daily_realized_pnl", 0.0)
             self._daily_loss_date = state.get("daily_loss_date", "")
+
+        self._pending_cancels = dict(state.get("pending_cancels", {}))
 
         # Restore restart tracking
         self._restart_count = state.get("restart_count", 0)
@@ -1943,13 +1990,11 @@ class RubberBandScalper(
                     logger.error(f"Heartbeat stall check error: {e}")
 
                 # Refresh universe periodically
-                if time.monotonic() - last_universe_refresh > UNIVERSE_REFRESH_INTERVAL:
-                    symbols = self.get_trading_symbols()
-                    last_universe_refresh = time.monotonic()
-                    if not symbols:
-                        logger.warning("No symbols — retrying in 60s")
-                        time.sleep(60)
-                        continue
+                if not symbols or time.monotonic() - last_universe_refresh > UNIVERSE_REFRESH_INTERVAL:
+                    fresh = self._refresh_universe()
+                    if fresh:
+                        symbols = fresh
+                        last_universe_refresh = time.monotonic()
 
                 # Wait for next 15m bar close
                 self._wait_for_bar()
@@ -1959,9 +2004,7 @@ class RubberBandScalper(
 
                 # Reset error counter on successful cycle
                 self._consecutive_errors = 0
-                if self._safe_mode:
-                    self._safe_mode = False
-                    logger.info("Safe mode deactivated: successful cycle completed")
+                self._leave_safe_mode_if_healthy()
 
                 # Auto-reset restart_count after 16 consecutive clean cycles
                 self._clean_cycles_count += 1

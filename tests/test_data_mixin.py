@@ -27,6 +27,8 @@ def _make_host(whitelist: list[str] | None = None, exclude: list[str] | None = N
             self._cfg.symbol_whitelist = whitelist or []
             self._cfg.exclude_symbols = exclude or []
             self._cfg.min_volume_rank = 50
+            self._rate_limiter = None
+            self._note_api_error = MagicMock()
 
     return Host()
 

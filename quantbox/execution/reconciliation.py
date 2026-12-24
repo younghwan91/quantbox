@@ -61,6 +61,8 @@ class ReconciliationMixin:
         if self.paper_mode:
             return
 
+        self._retry_pending_cancels()
+
         # Batch optimization: fetch ALL open algo orders in one API call.
         # Orders present in this set are still active (NEW/WORKING) — no need
         # to call get_order() individually. Only absent orders (potentially
