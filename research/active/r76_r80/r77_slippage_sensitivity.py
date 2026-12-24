@@ -254,7 +254,7 @@ def main() -> None:
           f"avg cost vs {len(white)*COST_DIRECTIONAL:.4f} flat")
     print(f"\n  Recommendation: use tiered for realistic cost modeling.")
     print(f"  Use conservative for worst-case stress testing.")
-    print(f"  Production slippage_mode='{cfg_obj.slippage_mode}' (from config).")
+    print(f"  Production uses the flat cost model (cfg.round_trip_cost).")
 
 
 if __name__ == "__main__":

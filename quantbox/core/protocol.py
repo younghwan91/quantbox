@@ -293,18 +293,6 @@ class ScalperProtocol(Protocol):
         """Check trail order status. Delegates to Algo API. Returns status dict or None."""
         ...
 
-    def _verify_algo_order_active(self, algo_id: str, symbol: str) -> str | None:
-        """Verify an algo order is still active. Returns status string or None."""
-        ...
-
-    def _check_bracket_staleness(self) -> None:
-        """Check if any SL algo orders have expired or been cancelled."""
-        ...
-
-    def _verify_ratchet(self, sym: str, pos: dict, expected_price: float) -> bool:
-        """Verify a ratchet SL update was accepted. Returns True if OK."""
-        ...
-
     def _check_order_filled(self, symbol: str, order_id: str) -> dict[str, Any] | None:
         """Check if a server-side algo order has been filled; return fill dict or None."""
         ...
