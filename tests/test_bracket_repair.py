@@ -583,7 +583,10 @@ class TestLimitChaserPartialFillNoPosition:
             }
 
         mock_client.futures_get_order.side_effect = mock_get_order
-        mock_client.futures_cancel_order.return_value = {}
+        mock_client.futures_cancel_order.side_effect = [
+            {"status": "CANCELED", "executedQty": "0.005", "cumQuote": "250"},
+            {"status": "CANCELED", "executedQty": "0", "cumQuote": "0"},
+        ]
 
         # Market fallback → NO_POSITION (position closed between orders)
         chaser._market_fallback = MagicMock(return_value="NO_POSITION")

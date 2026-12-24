@@ -321,15 +321,29 @@ class CommandsMixin:
             return f"⚠️ [{position_key}] 이미 내부 상태에 존재 — adopt 불필요"
 
         # Adopt: open position in strategy state with exchange data
+        if self.vs_config:
+            adopt_params = {
+                # SL/TP 거리 = move_size × sl/tp. VolStraddle 의 sl/tp 는 이미 가격 비율이다.
+                "move_size": 1.0,
+                # 트레일 파라미터가 있는 정식 이름이어야 한다. 모르는 이름이면 get_trail_params()
+                # 가 매 동기화마다 예외를 내 전체 포지션 관리가 멈춘다.
+                "strategy_type": VR_DIRECTIONAL,
+                # 생략하면 같은 심볼의 직전 스캔 메타(다른 전략의 SL/TP)를 물려받는다.
+                "sl": self.vs_config.d_sl,
+                "tp": self.vs_config.d_tp,
+                "tf": "15m",
+                "max_hold": self.vs_config.get_max_hold("15m"),
+            }
+        else:
+            adopt_params = {"move_size": 0.03, "strategy_type": "adopted"}
         self.strategy.open_position(
             symbol=api_sym,
             signal=signal,
             entry_price=entry_px,
             notional=notional,
             leverage=int(float(target_pos.get("leverage", 1))),
-            move_size=0.03,
             position_side=ep_side if ep_side in ("LONG", "SHORT") else None,
-            strategy_type="adopted",
+            **adopt_params,
         )
 
         self._save_state()

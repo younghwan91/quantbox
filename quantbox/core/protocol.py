@@ -278,6 +278,10 @@ class ScalperProtocol(Protocol):
         """Cancel a trail order. Delegates to Algo API. Returns True on success."""
         ...
 
+    def _resize_brackets(self, symbol: str, pos: dict, quantity: float) -> None:
+        """Re-place the SL for a corrected quantity and clear TP/trail for bracket repair."""
+        ...
+
     def _check_trail_regular(self, symbol: str, order_id: str) -> dict[str, Any] | None:
         """Check trail order status. Delegates to Algo API. Returns status dict or None."""
         ...

@@ -144,6 +144,15 @@ class ReconciliationMixin:
                         fill_qty,
                         "server_tp",
                     )
+                    # TP/SL 은 LIMIT 으로 체결되고 TRIGGERED 도 체결로 본다 (규칙 #4).
+                    # 가격이 limit 을 건너뛰면 포지션이 남으므로 거래소를 확인한다 (규칙 #9).
+                    self._force_close_residual(
+                        api_sym,
+                        close_side="BUY" if pos.get("signal") == -1 else "SELL",
+                        pos_side=pos.get("position_side"),
+                        context="Server TP residual",
+                        reduce_only=(pos.get("position_side") is None),
+                    )
                     continue
                 elif filled and filled.get("status") in ALGO_ORDER_DEAD_STATUSES:
                     pos["server_tp_order_id"] = None
@@ -183,6 +192,13 @@ class ReconciliationMixin:
                         fill_price,
                         fill_qty,
                         "server_sl",
+                    )
+                    self._force_close_residual(
+                        api_sym,
+                        close_side="BUY" if pos.get("signal") == -1 else "SELL",
+                        pos_side=pos.get("position_side"),
+                        context="Server SL residual",
+                        reduce_only=(pos.get("position_side") is None),
                     )
                     continue
                 elif filled and filled.get("status") in ALGO_ORDER_DEAD_STATUSES:
@@ -429,7 +445,7 @@ class ReconciliationMixin:
                         target_retrace=repair_tp,
                         position_side=pos.get("position_side"),
                     )
-                    if new_tp:
+                    if new_tp and new_tp != "WOULD_TRIGGER":
                         pos["server_tp_order_id"] = new_tp
                         if self.config.partial_exit_enabled:
                             pos["server_tp_is_partial"] = True
@@ -478,7 +494,7 @@ class ReconciliationMixin:
                             activation_price=ap,
                             position_side=pos.get("position_side"),
                         )
-                        if new_trail:
+                        if new_trail and new_trail != "WOULD_TRIGGER":
                             pos["server_trail_order_id"] = new_trail
                             logger.info(
                                 f"[{sym}] BRACKET REPAIR: Trail placed orderId={new_trail} "
@@ -711,6 +727,9 @@ class ReconciliationMixin:
                     self._cancel_server_stop_loss(api_sym, sl_oid)
                 if tp_oid:
                     self._cancel_server_take_profit(api_sym, tp_oid)
+                trail_oid = pos.get("server_trail_order_id")
+                if trail_oid:
+                    self._cancel_trail_regular(api_sym, str(trail_oid))
                 self._record_server_fill(sym, fill_price, 0, "ghost_reconcile")
                 continue
 
@@ -726,6 +745,7 @@ class ReconciliationMixin:
                 )
                 # Update internal notional to match exchange reality
                 pos["notional"] = exchange_qty * pos["entry_price"]
+                self._resize_brackets(sym, pos, exchange_qty)
 
         # ── Phase 2: Reverse ghost — exchange has position not in state ──
         # Build set of all keys already tracked internally.

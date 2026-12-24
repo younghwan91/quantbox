@@ -39,7 +39,6 @@ import argparse
 import concurrent.futures
 import logging
 import logging.handlers
-import math
 import re
 import time
 from datetime import datetime, timezone
@@ -68,7 +67,7 @@ from quantbox.notifications.discord import DiscordNotifier
 from quantbox.strategy.vol_straddle import VolStraddleConfig, VolStraddleStrategy
 from quantbox.core.bot_utils import GIT_COMMIT, setup_logging
 from quantbox.core.strategy_names import DONCHIAN, MA_CLUSTER, VR_DIRECTIONAL, normalize_strategy_type
-from quantbox.core.types import calc_upnl_pct, to_api_symbol
+from quantbox.core.types import calc_upnl_pct, floor_to_step, to_api_symbol
 from quantbox.core.commands import CommandsMixin
 from quantbox.execution.algo_api import AlgoApiClient
 from quantbox.core.loop_mixin import LoopMixin
@@ -555,7 +554,22 @@ class RubberBandScalper(
                 logger.warning(f"[{symbol}] NO POSITION on exchange — reduceOnly rejected. Position already closed.")
                 return {"status": "NO_POSITION"}
 
-            if result.status in (ChaseFillStatus.FILLED, ChaseFillStatus.FALLBACK_MARKET):
+            # 진입이 일부만 체결된 채 실패해도 거래소에는 그만큼 포지션이 있다. None 을 돌려주면
+            # SL 도 상태 기록도 없는 포지션이 남으므로 체결분만큼의 진입으로 처리한다.
+            # 청산(leverage 기본값 1)은 기존대로 실패 처리한다 — 포지션이 상태에 남고 재시도된다.
+            partial_entry = (
+                result.status == ChaseFillStatus.FAILED
+                and result.filled_quantity > 0
+                and not reduce_only
+                and leverage > 1
+            )
+            if partial_entry:
+                logger.warning(
+                    f"[{symbol}] Entry stopped after partial fill: {result.filled_quantity:.6f}/{quantity:.6f} — "
+                    f"keeping filled quantity"
+                )
+
+            if partial_entry or result.status in (ChaseFillStatus.FILLED, ChaseFillStatus.FALLBACK_MARKET):
                 if result.avg_price <= 0:
                     logger.error(f"[{symbol}] FILLED but avg_price=0 → treating as FAILED")
                     return None
@@ -604,8 +618,7 @@ class RubberBandScalper(
         info = self.get_symbol_info(symbol)
         step = info.get("step_size", 0.001)
         prec = info.get("quantity_precision", 3)
-        rounded = math.floor(qty / step) * step
-        return round(rounded, prec)
+        return floor_to_step(qty, step, prec)
 
     # ==================== Main Cycle ====================
 
@@ -862,7 +875,7 @@ class RubberBandScalper(
                         entry_price = pos.get("entry_price", current_price)
                         pos_side = pos.get("position_side")
                         notional = pos.get("notional", 0.0)
-                        qty = notional / entry_price if entry_price > 0 else 0.0
+                        qty = self._round_qty(notional / entry_price, api_sym) if entry_price > 0 else 0.0
                         if qty > 0 and self.vs_config.is_trail_enabled(strategy_type):
                             cr, _, cs = self._get_trail_params(strategy_type, signal, entry_price)
                             trail_id = self._place_trail_regular(
@@ -873,7 +886,7 @@ class RubberBandScalper(
                                 activation_price=current_price,
                                 position_side=pos_side,
                             )
-                            if trail_id:
+                            if trail_id and trail_id != "WOULD_TRIGGER":
                                 pos["server_trail_order_id"] = trail_id
                                 logger.info(
                                     f"[{pos_key}] Fallback server trail PLACED: "
@@ -1335,6 +1348,7 @@ class RubberBandScalper(
                         f"exchange={exchange_qty:.6f} diff={qty_diff_pct:.1f}%. Correcting."
                     )
                     pos["notional"] = exchange_qty * pos["entry_price"]
+                    self._resize_brackets(pos_key, pos, exchange_qty)
                     self.discord.send(
                         content=(
                             f"⚠️ **[{pos_key}] 수량 불일치 보정**: 내부={internal_qty:.6f} → 거래소={exchange_qty:.6f}"

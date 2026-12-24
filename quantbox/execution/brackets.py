@@ -371,6 +371,52 @@ class BracketMixin:
         """
         return self._cancel_server_order(symbol, order_id, "take-profit")
 
+    def _resize_brackets(self: "ScalperProtocol", symbol: str, pos: dict, quantity: float) -> None:
+        """포지션 수량이 보정된 뒤 브라켓 수량을 맞춘다.
+
+        새 SL 을 먼저 걸고 옛 SL 을 취소해 보호 공백을 만들지 않는다. 새 SL 을 걸지 못하면
+        옛 SL 을 그대로 둔다. TP/트레일은 취소하고 ID 를 비워 다음 동기화의 브라켓 복구가
+        보정된 수량으로 다시 걸게 한다.
+
+        Args:
+            symbol: Position key (may be compound).
+            pos: 보정된 포지션.
+            quantity: 거래소의 실제 수량.
+        """
+        if self.paper_mode:
+            return
+        api_sym = to_api_symbol(symbol, pos)
+        old_sl = pos.get("server_sl_order_id")
+        if old_sl:
+            if pos.get("partial_closed") and self.config.breakeven_after_partial:
+                stop_mult = 0.0001  # BE stop for runner
+            else:
+                stop_mult = pos.get("entry_stop_mult", self.config.stop_mult)
+            new_sl = self._place_server_stop_loss(
+                symbol=api_sym,
+                signal=pos["signal"],
+                quantity=quantity,
+                entry_price=pos["entry_price"],
+                move_size=pos.get("move_size", 0.03),
+                stop_mult=stop_mult,
+                position_side=pos.get("position_side"),
+            )
+            if not new_sl or new_sl == "WOULD_TRIGGER":
+                logger.error(f"[{symbol}] Bracket resize FAILED — keeping old SL algoId={old_sl}")
+                return
+            pos["server_sl_order_id"] = new_sl
+            pos["_server_sl_pct"] = 0.0
+            self._cancel_server_stop_loss(api_sym, old_sl)
+
+        tp_oid = pos.get("server_tp_order_id")
+        if tp_oid and self._cancel_server_take_profit(api_sym, tp_oid):
+            pos["server_tp_order_id"] = None
+        trail_oid = pos.get("server_trail_order_id")
+        if trail_oid and self._cancel_trail_regular(api_sym, str(trail_oid)):
+            pos["server_trail_order_id"] = None
+        self._save_state()
+        logger.info(f"[{symbol}] Brackets resized to qty={quantity:.6f}")
+
     # ── Server-Side Trailing Stop (TRAILING_STOP_MARKET) ──────────────────
     # r90 migration: replaces dead client-side trail + ratchet with Binance's
     # native tick-by-tick trailing stop. Uses Algo Order API with

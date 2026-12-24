@@ -16,12 +16,14 @@ Safety:
 """
 
 import logging
-import math
 import time
 from dataclasses import dataclass
 from enum import Enum
 
-from quantbox.core.types import ALGO_ORDER_DEAD_STATUSES, round_to_tick
+import requests  # type: ignore[import-untyped]
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+
+from quantbox.core.types import ALGO_ORDER_DEAD_STATUSES, floor_to_step, round_to_tick
 
 logger = logging.getLogger("LimitChaser")
 
@@ -81,6 +83,38 @@ class ChaseResult:
     chase_count: int
     elapsed_seconds: float
     maker_fill: bool
+
+
+#: 더 이상 체결이 일어나지 않는 일반 주문 상태.
+_TERMINAL_STATUSES = frozenset({"FILLED", "EXPIRED_IN_MATCH"}) | frozenset(ALGO_ORDER_DEAD_STATUSES)
+
+#: 주문이 실제로 접수됐는지 알 수 없는 서버 오류 (-1000 UNKNOWN, -1001 DISCONNECTED,
+#: -1006 UNEXPECTED_RESP, -1007 TIMEOUT). 그 밖의 API 오류 코드는 확정된 거절이다.
+_AMBIGUOUS_API_CODES = frozenset({-1000, -1001, -1006, -1007})
+
+
+def _is_ambiguous_error(e: Exception) -> bool:
+    """요청이 거래소에 접수됐을 수도 있는 오류인지 (타임아웃·연결 끊김·5xx)."""
+    if isinstance(e, BinanceAPIException):
+        # code 0 은 본문이 JSON 이 아닌 응답 (게이트웨이 5xx)
+        return e.code in _AMBIGUOUS_API_CODES or e.code == 0
+    return isinstance(e, (requests.exceptions.RequestException, BinanceRequestException, TimeoutError, ConnectionError))
+
+
+def _client_id(prefix: str, suffix: str) -> str:
+    """newClientOrderId 를 만든다. 36자를 넘으면 거절되므로 고유한 뒷부분(시각)을 남긴다."""
+    return f"{prefix}_{suffix}"[-36:]
+
+
+def _executed(order: dict, limit_price: float) -> tuple[float, float]:
+    """주문 응답에서 (체결수량, 평균가)를 꺼낸다."""
+    qty = float(order.get("executedQty", 0) or 0)
+    if qty <= 0:
+        return 0.0, 0.0
+    price = float(order.get("avgPrice", 0) or 0)
+    if price <= 0:
+        price = float(order.get("cumQuote", 0) or 0) / qty
+    return qty, price if price > 0 else limit_price
 
 
 class LimitOrderChaser:
@@ -159,8 +193,7 @@ class LimitOrderChaser:
         """
         if step_size <= 0:
             return quantity
-        rounded = math.floor(quantity / step_size) * step_size
-        return round(rounded, quantity_precision)
+        return floor_to_step(quantity, step_size, quantity_precision)
 
     def chase_limit_order(
         self,
@@ -230,6 +263,29 @@ class LimitOrderChaser:
         weighted_price_sum = 0.0
         last_order_id = ""
 
+        def book(executed: float, price: float) -> None:
+            """확정된 체결량을 누적하고 남은 수량을 다시 계산한다."""
+            nonlocal remaining_qty, total_filled, weighted_price_sum
+            weighted_price_sum += executed * price
+            total_filled += executed
+            remaining_qty = quantity - total_filled
+            if remaining_qty < 1e-12:  # 부동소수점 찌꺼기 (step_size=0 경로)
+                remaining_qty = 0.0
+            if step_size > 0:
+                remaining_qty = self.round_quantity(remaining_qty, step_size, quantity_precision)
+
+        def result(status: ChaseFillStatus) -> ChaseResult:
+            """지금까지의 limit 체결로 결과를 만든다."""
+            return ChaseResult(
+                status=status,
+                filled_quantity=total_filled,
+                avg_price=weighted_price_sum / total_filled if total_filled > 0 else 0.0,
+                order_id=last_order_id,
+                chase_count=chase_count,
+                elapsed_seconds=time.monotonic() - start_time,
+                maker_fill=status == ChaseFillStatus.FILLED,
+            )
+
         while chase_count <= self.config.max_chase_ticks:
             elapsed = time.monotonic() - start_time
             if self.config.timeout_seconds > 0 and elapsed >= self.config.timeout_seconds:
@@ -255,7 +311,7 @@ class LimitOrderChaser:
 
             # 3. Place limit order
             try:
-                order_params = dict(
+                order_params: dict = dict(
                     symbol=symbol,
                     side=side,
                     type="LIMIT",
@@ -271,7 +327,7 @@ class LimitOrderChaser:
                 # T1-1: Attach clientOrderId for audit trail and duplicate detection.
                 # Format: '{prefix}_{tick_n}' — unique per chase attempt.
                 if client_order_id_prefix:
-                    order_params["newClientOrderId"] = f"{client_order_id_prefix}_{chase_count}"
+                    order_params["newClientOrderId"] = _client_id(client_order_id_prefix, str(chase_count))
                 order = self.client.futures_create_order(**order_params)
                 last_order_id = str(order["orderId"])
                 logger.debug(
@@ -284,6 +340,9 @@ class LimitOrderChaser:
                 # -4118: ReduceOnly order failed (no position exists)
                 # -2022: ReduceOnly order rejected
                 if "-4118" in err_str or "-2022" in err_str:
+                    # 이전 틱에서 일부 체결됐으면 그 수량을 보고한다 (fallback 경로와 동일)
+                    if total_filled > 0:
+                        return result(ChaseFillStatus.FILLED)
                     return ChaseResult(
                         status=ChaseFillStatus.NO_POSITION,
                         filled_quantity=0.0,
@@ -300,97 +359,57 @@ class LimitOrderChaser:
                         f"[{symbol}] Position size exceeds Binance notional limit at "
                         f"current leverage (-2027). Skipping MARKET fallback."
                     )
-                    return ChaseResult(
-                        status=ChaseFillStatus.FAILED,
-                        filled_quantity=0.0,
-                        avg_price=0.0,
-                        order_id="",
-                        chase_count=chase_count,
-                        elapsed_seconds=time.monotonic() - start_time,
-                        maker_fill=False,
-                    )
+                    return result(ChaseFillStatus.FAILED)
+                if _is_ambiguous_error(e):
+                    # 요청이 거래소에 도달했을 수 있다. 주문이 없다고 확인되기 전에는
+                    # 다음 주문을 내면 이중 체결이 된다.
+                    client_id = order_params.get("newClientOrderId")
+                    settled = self._settle_order(symbol, limit_price, client_id=client_id) if client_id else None
+                    if settled is None:
+                        logger.critical(
+                            f"[{symbol}] Order state UNKNOWN after create error (clientId={client_id}) — "
+                            f"NOT sending another order. Check exchange."
+                        )
+                        return result(ChaseFillStatus.FAILED)
+                    book(*settled)
+                    if remaining_qty <= 0:
+                        return result(ChaseFillStatus.FILLED)
                 break
 
             # 4. Wait and check fill
             time.sleep(self.config.chase_interval_seconds)
 
+            # 이 주문의 최종 체결량이 확정된 뒤에만 book() 한다. 조회 시점의 부분 체결을
+            # 먼저 더하면 취소 직전에 추가로 체결된 수량이 누락돼 같은 수량을 또 주문한다.
+            settled = None
+            query_failed = False
             try:
                 order_status = self.client.futures_get_order(symbol=symbol, orderId=int(last_order_id))
-                status = order_status["status"]
-                filled_qty = float(order_status["executedQty"])
-                avg_price = float(order_status.get("avgPrice", limit_price))
-
-                if filled_qty > 0:
-                    weighted_price_sum += filled_qty * avg_price
-                    total_filled += filled_qty
-                    remaining_qty = quantity - total_filled
-                    # 부분 체결 후 남은 수량을 step_size에 맞게 반올림
-                    if step_size > 0:
-                        remaining_qty = self.round_quantity(remaining_qty, step_size, quantity_precision)
-
-                if status == "FILLED":
-                    logger.info(
-                        f"[{symbol}] Limit FILLED: {side} {total_filled} "
-                        f"@ {weighted_price_sum / total_filled:.4f} "
-                        f"(chase #{chase_count})"
-                    )
-                    return ChaseResult(
-                        status=ChaseFillStatus.FILLED,
-                        filled_quantity=total_filled,
-                        avg_price=weighted_price_sum / total_filled,
-                        order_id=last_order_id,
-                        chase_count=chase_count,
-                        elapsed_seconds=time.monotonic() - start_time,
-                        maker_fill=True,
-                    )
-
-                if remaining_qty <= 0:
-                    return ChaseResult(
-                        status=ChaseFillStatus.FILLED,
-                        filled_quantity=total_filled,
-                        avg_price=weighted_price_sum / total_filled,
-                        order_id=last_order_id,
-                        chase_count=chase_count,
-                        elapsed_seconds=time.monotonic() - start_time,
-                        maker_fill=True,
-                    )
-
-                # 5. Cancel unfilled order
-                if status in ("NEW", "PARTIALLY_FILLED"):
-                    try:
-                        self.client.futures_cancel_order(symbol=symbol, orderId=int(last_order_id))
-                    except Exception as cancel_err:
-                        logger.warning(f"[{symbol}] Cancel failed (may already be filled): {cancel_err}")
-                        # Re-check after cancel failure
-                        try:
-                            recheck = self.client.futures_get_order(symbol=symbol, orderId=int(last_order_id))
-                            if recheck["status"] == "FILLED":
-                                filled_qty = float(recheck["executedQty"])
-                                avg_p = float(recheck.get("avgPrice", limit_price))
-                                extra = filled_qty - (total_filled - remaining_qty + quantity - remaining_qty)  # noqa: F841
-                                weighted_price_sum = filled_qty * avg_p
-                                total_filled = filled_qty
-                                return ChaseResult(
-                                    status=ChaseFillStatus.FILLED,
-                                    filled_quantity=total_filled,
-                                    avg_price=weighted_price_sum / total_filled if total_filled > 0 else 0,
-                                    order_id=last_order_id,
-                                    chase_count=chase_count,
-                                    elapsed_seconds=time.monotonic() - start_time,
-                                    maker_fill=True,
-                                )
-                        except Exception:
-                            pass
-
+                if order_status["status"] in _TERMINAL_STATUSES:
+                    settled = _executed(order_status, limit_price)
             except Exception as e:
                 logger.error(f"[{symbol}] Order status check failed: {e}")
-                # Try to cancel just in case
-                try:
-                    self.client.futures_cancel_order(symbol=symbol, orderId=int(last_order_id))
-                except Exception:
-                    pass
-                break
+                query_failed = True
 
+            # 5. Cancel unfilled order, then read its final executed quantity
+            if settled is None:
+                settled = self._settle_order(symbol, limit_price, order_id=last_order_id)
+            if settled is None:
+                logger.critical(
+                    f"[{symbol}] Order state UNKNOWN (orderId={last_order_id}) — NOT sending another order. Check exchange."
+                )
+                return result(ChaseFillStatus.FAILED)
+
+            book(*settled)
+            if remaining_qty <= 0:
+                logger.info(
+                    f"[{symbol}] Limit FILLED: {side} {total_filled} "
+                    f"@ {weighted_price_sum / total_filled:.4f} (chase #{chase_count})"
+                )
+                return result(ChaseFillStatus.FILLED)
+
+            if query_failed:
+                break  # API 가 불안정하면 추격을 멈추고 남은 수량만 fallback 으로 넘긴다
             chase_count += 1
 
         # Fallback
@@ -435,6 +454,7 @@ class LimitOrderChaser:
                 quantity_precision,
                 reduce_only=reduce_only,
                 position_side=position_side,
+                client_order_id=_client_id(client_order_id_prefix, "m") if client_order_id_prefix else None,
             )
             if market_result == "NO_POSITION":
                 # v12.3.1: If we already had partial limit fills before
@@ -497,6 +517,7 @@ class LimitOrderChaser:
         quantity_precision: int = 8,
         reduce_only: bool = False,
         position_side: str | None = None,
+        client_order_id: str | None = None,
     ) -> tuple[float, float, str] | str | None:
         """시장가 fallback 주문.
 
@@ -512,6 +533,7 @@ class LimitOrderChaser:
             quantity_precision: 수량 소수점 자릿수.
             reduce_only: True면 reduceOnly=True로 주문.
             position_side: Hedge Mode용 ('LONG'/'SHORT'). None이면 One-Way.
+            client_order_id: 응답을 못 받았을 때 체결 여부를 조회할 newClientOrderId.
 
         Returns:
             (filled_qty, avg_price, order_id) 또는 None.
@@ -535,6 +557,8 @@ class LimitOrderChaser:
                 order_params["positionSide"] = position_side
             elif reduce_only:
                 order_params["reduceOnly"] = "true"
+            if client_order_id:
+                order_params["newClientOrderId"] = client_order_id
             order = self.client.futures_create_order(**order_params)
             order_id = str(order["orderId"])
 
@@ -581,7 +605,62 @@ class LimitOrderChaser:
             # -4118/-2022: position already gone — not a real error
             if "-4118" in err_str or "-2022" in err_str:
                 return "NO_POSITION"
+            if client_order_id and _is_ambiguous_error(e):
+                settled = self._settle_order(symbol, 0.0, client_id=client_order_id)
+                if settled is None:
+                    logger.critical(f"[{symbol}] MARKET state UNKNOWN (clientId={client_order_id}). Check exchange.")
+                elif settled[0] > 0 and settled[1] > 0:
+                    return settled[0], settled[1], client_order_id
             return None
+
+    def _settle_order(
+        self,
+        symbol: str,
+        limit_price: float,
+        order_id: str | None = None,
+        client_id: str | None = None,
+        max_retries: int = 3,
+        retry_interval: float = 0.5,
+    ) -> tuple[float, float] | None:
+        """주문을 취소하고 최종 (체결수량, 평균가)를 확정한다.
+
+        Args:
+            symbol: 심볼.
+            limit_price: 응답에 가격이 없을 때 쓸 가격.
+            order_id: 거래소 주문 ID.
+            client_id: order_id 를 모를 때 쓰는 newClientOrderId.
+            max_retries: 상태 조회 최대 횟수.
+            retry_interval: 조회 간격 (초).
+
+        Returns:
+            확정된 (executed_qty, avg_price). 주문이 존재하지 않으면 (0.0, 0.0).
+            끝까지 확정하지 못하면 None — 이때 호출자는 추가 주문을 내면 안 된다.
+        """
+        ref: dict = {"orderId": int(order_id)} if order_id else {"origClientOrderId": client_id}
+        cancelled = False
+        not_found = 0
+        for attempt in range(max_retries):
+            if not cancelled:
+                try:
+                    resp = self.client.futures_cancel_order(symbol=symbol, **ref)
+                    cancelled = True
+                    if isinstance(resp, dict) and "executedQty" in resp:
+                        return _executed(resp, limit_price)
+                except Exception as e:
+                    logger.warning(f"[{symbol}] Cancel failed (may already be filled): {e}")
+            try:
+                status = self.client.futures_get_order(symbol=symbol, **ref)
+                if cancelled or status["status"] in _TERMINAL_STATUSES:
+                    return _executed(status, limit_price)
+            except Exception as e:
+                logger.warning(f"[{symbol}] Order query failed (attempt {attempt + 1}): {e}")
+                if "-2013" in str(e):  # Order does not exist
+                    not_found += 1
+            time.sleep(retry_interval)
+        # 생성 응답을 못 받은 주문만 "없음"으로 볼 수 있다. orderId 를 받은 주문의 -2013 은 조회 지연이다.
+        if order_id is None and not_found == max_retries:
+            return 0.0, 0.0
+        return None
 
     def _verify_market_order(
         self,

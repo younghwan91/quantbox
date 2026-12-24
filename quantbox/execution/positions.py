@@ -1033,6 +1033,15 @@ class PositionMixin:
                     }
                 )
             self._save_state()
+            # -2022 는 "포지션 없음"만 뜻하지 않는다 (남은 수량보다 큰 청산 주문도 거절된다).
+            # 규칙 #9: 거래소 잔량이 0 인지 확인한다.
+            self._force_close_residual(
+                api_symbol,
+                close_side=side,
+                pos_side=pos_side,
+                context="NO_POSITION residual",
+                reduce_only=(pos_side is None),
+            )
             return True
 
         if result is None:
