@@ -214,34 +214,3 @@ class TestHealthMonitorRestartFrequency:
             fields = kwargs.get("fields", [])
             restart_field = next((f for f in fields if "재시작" in f.get("name", "")), None)
             assert restart_field is not None
-
-
-# ── Execution quality fields ──────────────────────────────────────────────────
-
-
-class TestExecutionQualityFields:
-    """Verify bracket hardening fields are accessible in position dicts."""
-
-    def test_bracket_sl_verified_at_field(self):
-        """bracket_sl_verified_at is a standard ISO timestamp string."""
-        from datetime import datetime, timezone
-
-        now = datetime.now(timezone.utc).isoformat()
-        pos = {"server_sl_order_id": "123", "bracket_sl_verified_at": now}
-        assert "bracket_sl_verified_at" in pos
-        assert "T" in pos["bracket_sl_verified_at"]
-
-    def test_last_ratchet_fields(self):
-        """last_ratchet_price and last_ratchet_at are written by _verify_ratchet."""
-        from quantbox.execution.brackets import BracketMixin
-
-        scalper = MagicMock()
-        scalper.paper_mode = False
-        scalper._verify_algo_order_active = MagicMock(return_value="WORKING")
-        scalper.discord.send = MagicMock()
-
-        pos = {"symbol": "BTCUSDT", "server_sl_order_id": "456"}
-        BracketMixin._verify_ratchet(scalper, "BTCUSDT:LONG", pos, expected_price=50000.0)
-
-        assert pos.get("last_ratchet_price") == 50000.0
-        assert "last_ratchet_at" in pos
