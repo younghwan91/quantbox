@@ -28,6 +28,9 @@
     ],
     "research/active/r31_r40/r40c_stats_deep.py": [
       "d_sl=0.01"
+    ],
+    "research/active/r41_r45/r42_regime_adaptive.py": [
+      "d_sl=0.01"
     ]
   }
 }
