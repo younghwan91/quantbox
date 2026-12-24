@@ -11,12 +11,12 @@ license: MIT
 
 ## Purpose
 
-All 8 rules in CLAUDE.md exist because of real capital losses. Before committing, verify every code change against this checklist.
+The rules in CLAUDE.md exist because of real capital losses. Before committing, verify every code change against this checklist.
 
 ## Pre-Commit Verification (Checklist)
 
 ### Rule #1: Leverage Only in Entry Paths
-- **File**: `scalper.py:517-531` (entry), `scalper.py:1323` (close guard)
+- **File**: `scalper.py`, `_place_order()` (entry and close guard)
 - **Check**: Is `futures_change_leverage()` called only in entry logic?
 - **Violation**: Changing leverage on close/reduce causes liquidation
 - ❏ Search for `futures_change_leverage` in modified files
@@ -40,19 +40,19 @@ All 8 rules in CLAUDE.md exist because of real capital losses. Before committing
 - ❏ Tests verify dd_scaling applies when slots constrained
 
 ### Rule #4: Order Fill Check Handles Both TRIGGERED and FINISHED
-- **File**: `execution/inflight.py` order fill detection
+- **File**: `execution/brackets.py`, `_check_order_filled()`
 - **Check**: SL/TP trigger status detection
 - **Violation**: Missed fills if only checking FINISHED status
 - ❏ Verify `_check_order_filled()` checks both `TRIGGERED` and `FINISHED` states
 - ❏ Trailing stop triggers on TRIGGERED, regular SL on FINISHED
 
 ### Rule #5: Hedge Mode Close Uses Guard
-- **File**: `brackets.py:68-72` (positionSide + reduce_only)
+- **File**: `scalper.py`, `_place_order()` (positionSide + reduce_only)
 - **Check**: Hedge mode close safety
 - **Violation**: Changing leverage in hedge close reverses position
-- ❏ Verify: `if not reduce_only and leverage > 1: raise`
+- ❏ Verify leverage is changed only under `if not reduce_only and leverage > 1:`
 - ❏ Verify `positionSide` is set correctly (LONG vs SHORT)
-- ❏ Run: `grep -n "reduce_only=False" quantbox/execution/brackets.py`
+- ❏ Run: `grep -rn "reduce_only=False" quantbox/`
 
 ### Rule #6: Config Params Never Hardcoded
 - **File**: `strategy/vol_straddle/config.py` (VolStraddleConfig)

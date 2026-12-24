@@ -16,7 +16,7 @@ Run the standard diagnostics:
 3. Scan for ERROR/CRITICAL/Exception in latest log
 4. Check state file (positions, daily_loss_blocked, restart_count)
 5. Verify brackets (SL must exist for all positions)
-6. Check cycle timing (gap > 300s = stalled)
+6. Check cycle timing (cycles run every 15 min; gap > 1200s = stalled)
 
 ## Phase 2: Triage
 
@@ -29,7 +29,7 @@ Classify the session:
 | STALE (log 15-30min) | Wait one more check, restart if still stale |
 | Code error (ImportError, SyntaxError, AttributeError) | → Phase 3: Fix + Restart |
 | API error (-2019, -4028, etc.) | Log only, do NOT restart (transient) |
-| Missing SL bracket | → Phase 3: Restart (bracket repair happens on startup) |
+| Missing SL bracket | Do NOT restart: the running bot repairs brackets every cycle. If still missing after one more cycle, alert the user |
 | Ghost detected 3+ times | Log warning, do NOT auto-fix |
 
 ## Phase 3: Auto-Fix (only if Phase 2 triggers it)
@@ -39,10 +39,10 @@ Classify the session:
 2. Read the source file at the error location
 3. Fix the bug using Edit
 4. Run `uv run pytest tests/ -q --tb=line` (timeout 120s)
-5. If tests pass: commit with message `hotfix: {description}`
-6. If tests fail: revert with `git checkout -- .` and report "AUTO-FIX FAILED"
+5. If tests pass: commit on a `fix/` branch, open a PR to `develop`, and tell the user (direct pushes are rejected)
+6. If tests fail: undo only the files you edited (`git checkout -- <file>`) and report "AUTO-FIX FAILED"
 
-### For restart (DEAD, code fix applied, missing brackets):
+### For restart (DEAD, or code fix applied and no open positions):
 ```bash
 tmux kill-session -t quantbox 2>/dev/null
 sleep 2
@@ -75,7 +75,7 @@ or
 
 When the session is clean, do ONE small improvement per cycle. Pick from this list in order:
 
-### Trivial (auto-fix + commit immediately):
+### Trivial (fix, then commit as in Process below):
 1. `grep -rn "straddle" quantbox/ tests/ --include="*.py" | grep -v __pycache__ | grep -v straddle_pair_id | grep -v STRATEGY_ALIASES | grep -v "straddle_syms\|vr_straddle.*vr_directional\|vol_straddle"` — clean remaining straddle references
 2. `grep -rn "TODO\|FIXME\|HACK\|XXX" quantbox/ --include="*.py" | grep -v __pycache__` — resolve trivial TODOs
 3. `uv run ruff check quantbox/ 2>&1 | head -5` — fix lint warnings
@@ -94,8 +94,8 @@ When the session is clean, do ONE small improvement per cycle. Pick from this li
 2. Make ONE change (not multiple)
 3. Run `uv run ruff check quantbox/ --fix && uv run ruff format quantbox/ tests/`
 4. Run `uv run pytest tests/ -q --tb=line` (timeout 120s)
-5. If pass: `git add -u && git commit -m "chore: {description}"` + push
-6. If fail: `git checkout -- .` and skip
+5. If pass: commit only the files you edited on a `chore/` branch; put several small fixes in one PR to `develop`
+6. If fail: undo only the files you edited (`git checkout -- <file>`) and skip
 7. Report: `🔧 Watchdog: clean + {what was fixed}`
 
 If nothing trivial remains, check Small list and append to `.omc/watchdog-backlog.md`.

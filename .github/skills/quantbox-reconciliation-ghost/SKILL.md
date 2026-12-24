@@ -13,195 +13,76 @@ license: MIT
 
 Ghost positions = local state diverges from exchange reality. Causes failed closes, duplicate entries, margin calls. This skill provides diagnostic and recovery workflows.
 
-## Ghost Type Detection (Decision Tree)
+## Which kind is it?
 
-```
-Position exists in state file but NOT on Binance?
+The bot reconciles on every cycle and at startup, so first check whether it has already handled the case (Discord alert, `grep -i "ghost\|orphan" logs/bot/vol_straddle/*.log`). Names follow `quantbox/execution/reconciliation.py`.
 
-├─ Is the position VERY OLD (> max_hold duration)?
-│  └─ ORPHAN SL: Entry filled, but SL never triggered
-│     └─ Recovery: Manual close or let SL execute
-│
-├─ Is the position RECENT (< max_hold)?
-│  │
-│  └─ Check if SL was placed on Binance:
-│     ├─ SL order found on Binance? (check order status)
-│     │  └─ COUNTERPART SL RACE: SL placed but cancelled by us
-│     │     └─ Recovery: Re-place SL, re-sync state
-│     │
-│     ├─ SL order NOT found?
-│     │  ├─ Did we EVER try to place SL? (check logs)
-│     │  │  ├─ YES: FORWARD GHOST (SL request never reached Binance)
-│     │  │  │  └─ Recovery: Re-create bracket orders
-│     │  │  │
-│     │  │  └─ NO: INCOMPLETE ENTRY (position opened but SL skipped)
-│     │  │     └─ Recovery: Emergency close position immediately
-│     │  │
-│     │  └─ SL exists but position MISSING?
-│     │     └─ REVERSE GHOST (2026-03-13 incident: position closed but SL remains)
-│     │        └─ Recovery: Cancel orphan SL, sync state
+| State file | Binance | Name | What the bot does | What you do |
+|---|---|---|---|---|
+| position | none | **Ghost** | Looks up the SL/TP fill, records the trade, removes the position | Nothing on the exchange. **Never send a close order**: there is nothing to close, and in Hedge Mode it can only fail or hit a newer position |
+| none | position | **Reverse ghost (orphan)** | Alerts; does not trade it | User decides: `!adopt SYMBOL:SIDE` to manage it, or `!close-orphan SYMBOL:SIDE` |
+| position | position, no SL | **Missing bracket** | Places the SL again every cycle; closes the position if that keeps failing | If it is still missing after a cycle, alert the user |
+| none | SL/TP order only | **Orphan order** | Cancels orders it knows about | User confirms, then cancel by `algoId` |
 
-└─ If unsure, assume WORST CASE and close immediately
-```
+## Diagnostic steps
 
-## Diagnostic Steps (Checklist)
-
-### Step 1: Identify Ghost Positions
+### Step 1: Compare state and exchange
 
 ```python
-import json
-from datetime import datetime, timedelta
+from quantbox.core.scalper_state import load_scalper_state
 
-# Load state file
-with open('data/state/scalper_state.json') as f:
-    state = json.load(f)
+state = load_scalper_state()  # verifies the checksum
+on_exchange = {
+    f"{p['symbol']}:{p['positionSide']}"
+    for p in client.futures_position_information()
+    if float(p["positionAmt"]) != 0
+}
+in_state = set(state["positions"])
 
-# Load Binance positions via API
-binance_positions = client.futures_position_information()
-binance_symbols = {p['symbol'] for p in binance_positions if float(p['positionAmt']) != 0}
-
-# State vs Binance comparison
-state_symbols = set(state['positions'].keys())
-ghosts = state_symbols - binance_symbols  # In state, not on Binance
-
-print(f"Ghost positions: {ghosts}")
-for pos_key in ghosts:
-    pos = state['positions'][pos_key]
-    entry_time = datetime.fromtimestamp(pos['entry_time'])
-    age_hours = (datetime.now() - entry_time).total_seconds() / 3600
-    print(f"  {pos_key}: age={age_hours:.1f}h, size={pos.get('qty')}, entry_price={pos.get('entry_price')}")
+for key in in_state - on_exchange:
+    pos = state["positions"][key]
+    print(f"GHOST {key}: opened_at={pos.get('opened_at')} notional={pos.get('notional')} entry={pos['entry_price']}")
+for key in on_exchange - in_state:
+    print(f"REVERSE GHOST {key}")
 ```
 
-### Step 2: Check for Counterpart SL Race
+### Step 2: Find out how a ghost was closed
 
-Most common ghost cause: Our code tries to close while SL simultaneously triggers.
+SL, TP and trailing orders are **Algo orders**. `futures_get_all_orders` does not list them, so an empty result there does not mean the SL was never placed. Query the IDs saved with the position:
 
 ```python
-# Check if SL exists on Binance (even though position is gone)
-symbol = ghosts.pop()  # e.g., 'SUIUSDT'
-orders = client.futures_get_all_orders(symbol=symbol, limit=100)
+from quantbox.execution.algo_api import AlgoApiClient
 
-# Find the most recent SL order for this position
-sl_orders = [o for o in orders if 'STOP' in o['type']]
-if sl_orders:
-    latest_sl = max(sl_orders, key=lambda o: o['updateTime'])
-    print(f"Found SL order: {latest_sl['orderId']} status={latest_sl['status']} type={latest_sl['type']}")
-
-    if latest_sl['status'] == 'FILLED':
-        print("→ LIKELY: SL executed while we were closing (race condition)")
-        print("→ RECOVERY: Verify position actually closed, update state file")
-    elif latest_sl['status'] == 'CANCELED':
-        print("→ LIKELY: We cancelled SL before position closed (counterpart SL race)")
-        print("→ RECOVERY: Re-place SL immediately and retry close")
+algo = AlgoApiClient(client)
+for field in ("server_sl_order_id", "server_tp_order_id", "server_trail_order_id"):
+    if pos.get(field):
+        print(field, algo.get_order(int(pos[field])))  # algoStatus TRIGGERED/FINISHED = it closed the position
 ```
 
-### Step 3: Check Logs for SL Placement
+### Step 3: Check the records
 
-```bash
-# Search for SL placement attempts in the past 10 minutes
-grep -i "place.*stop\|stop.*loss\|activationPrice" data/logs/*.log | tail -20
+- Bot logs: `logs/bot/vol_straddle/`
+- Trades: `data/journal.sqlite` (`uv run python scripts/journal.py last 10`)
 
-# Look for errors in order placement
-grep -i "error\|-1022\|-2021\|-4120" data/logs/*.log | tail -20
+## Removing a ghost by hand
 
-# Check Discord alerts for clues
-# Manual inspection of #trading channel for position updates
-```
+Only if the bot did not remove it and Step 1 confirms there is no position on Binance. Ask the user first.
 
-### Step 4: Determine Ghost Type
-
-#### FORWARD GHOST (SL never placed)
-```
-Symptoms:
-- Position in state, NOT on Binance
-- No SL order found on Binance
-- Logs show entry filled but NO SL placement attempt
-
-Cause: Network failure, race condition, or SL placement code skipped
-
-Recovery:
-1. Close position manually on Binance:
-   client.futures_create_order(symbol='SUIUSDT', side='SELL', positionSide='LONG',
-                               type='MARKET', quantity=...)
-2. Update state: state['positions'].pop('SUIUSDT:LONG')
-3. Save state: json.dump(state, ...)
-4. Restart bot and let reconciliation verify
-```
-
-#### COUNTERPART SL RACE (Both close simultaneously)
-```
-Symptoms:
-- Position in state, NOT on Binance
-- SL order exists but is FILLED or CANCELLED
-- Logs show concurrent close + SL trigger
-
-Cause: Position closed while SL also triggered (legitimate race)
-
-Recovery:
-1. Verify position is actually closed on Binance:
-   positions = client.futures_position_information(symbol='SUIUSDT')
-   if float(positions[0]['positionAmt']) == 0: print("✓ Closed")
-2. Update state and PnL to match SL execution
-3. Restart bot
-```
-
-#### REVERSE GHOST (2026-03-13 incident)
-```
-Symptoms:
-- SL order exists on Binance (TRIGGERED or FILLED)
-- Position quantity is now 0
-- State file still shows open position
-
-Cause: SL executed closing the position, but our state update failed
-
-Recovery:
-1. Cancel orphan SL order (won't work if already filled):
-   client.futures_cancel_order(symbol='SUIUSDT', orderId=sl_order_id)
-2. Clear state: state['positions'].pop('SUIUSDT:LONG')
-3. Verify PnL: Look for SL execution in trade_journal.csv
-4. Restart bot
-```
-
-#### ORPHAN SL (Entry filled, SL never triggered)
-```
-Symptoms:
-- Position in state but very old (> max_hold_15m = 192 bars = 48 hours)
-- SL still placed on Binance but untouched
-
-Cause: Position hit max_hold limit but our close logic was overridden
-
-Recovery:
-1. Manually close the position:
-   client.futures_create_order(symbol='..', side='SELL', type='MARKET', quantity=...)
-2. Cancel orphan SL:
-   client.futures_cancel_order(...)
-3. Log incident and analyze why max_hold wasn't enforced
-4. Update state
-```
-
-## Quick Recovery Script
+1. **Stop the bot.** A running bot overwrites the file.
+2. Edit through the state module. The file has a checksum: after a plain `json.dump` it is rejected at startup and an older backup, still containing the ghost, is loaded.
 
 ```python
-# Emergency ghost recovery (use only if position is confirmed missing on Binance)
-import json
-
-with open('data/state/scalper_state.json') as f:
-    state = json.load(f)
-
-# Remove ghost position
-ghost_pos = 'SUIUSDT:LONG'
-if ghost_pos in state['positions']:
-    pos = state['positions'].pop(ghost_pos)
-    print(f"Removed ghost: {ghost_pos} (entry: {pos['entry_price']}, qty: {pos['qty']})")
-
-# Backup and save
 import shutil
-shutil.copy('data/state/scalper_state.json', 'data/state/scalper_state.json.backup')
-with open('data/state/scalper_state.json', 'w') as f:
-    json.dump(state, f, indent=2)
 
-print("State updated. Restart bot with: python -m quantbox.scalper --paper --once")
+from quantbox.core.scalper_state import STATE_FILE, load_scalper_state, save_scalper_state
+
+shutil.copy(STATE_FILE, STATE_FILE.with_suffix(".json.pre_fix_backup"))
+state = load_scalper_state()
+print(state["positions"].pop("SUIUSDT:LONG"))
+save_scalper_state(state)
 ```
+
+3. Restart in the original mode. `--paper` uses a different state file.
 
 ## Verification Tests
 
@@ -215,17 +96,15 @@ uv run pytest tests/test_reconciliation_reverse_ghost.py -v
 ```
 
 ## References
-- **Reconciliation logic**: `quantbox/execution/reconciliation.py` (lines 41-75 counterpart SL, lines 554-930 ghost detection)
+- **Reconciliation logic**: `quantbox/execution/reconciliation.py`
 - **Ghost detection guide**: `CLAUDE.md` (Incident-Driven Rules section)
-- **Incident #6 details**: 2026-03-13 reverse ghost (state file shows position, Binance shows 0, SL was filled)
 - **Related incidents**: Incident #4 (compound key), Incident #7 (CANCELED spelling)
 - **Tests**: `tests/test_reconciliation.py`, `tests/test_reconciliation_reverse_ghost.py`
-- **Source**: `quantbox/execution/reconciliation.py` (full implementation)
 
 ## When to Use This Skill
 
-- Position exists in Discord alerts but not on state/Binance (forward ghost)
-- Position closed but SL still exists on Binance (reverse ghost)
+- Position in state but not on Binance (ghost)
+- Position on Binance but not in state (reverse ghost)
 - Reconciliation loop is spinning (multiple sync attempts failing)
 - Position safety is uncertain (emergency close needed)
 - Debugging a failed close or duplicate entry
@@ -237,4 +116,4 @@ uv run pytest tests/test_reconciliation_reverse_ghost.py -v
 - Cause duplicate entries (margin call risk)
 - Prevent graceful shutdown
 
-If you cannot diagnose in 5 minutes, **close the position manually on Binance immediately** and investigate later.
+If a position on Binance has no SL and you cannot find out why within 5 minutes, tell the user so that they can close it. Do not send orders yourself.

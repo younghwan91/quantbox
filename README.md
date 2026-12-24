@@ -28,16 +28,16 @@ Verify backtest-live parity without API keys or downloaded market data:
 ```bash
 git clone https://github.com/younghwan91/quantbox.git && cd quantbox
 uv sync --dev
-uv run pytest tests/test_backtest_live_parity.py tests/test_backtest_plausibility.py -m "not slow" --no-cov -q
+uv run pytest tests/test_sim_core_live_parity.py tests/test_scan_gates.py tests/test_fine_exit_mechanics.py tests/test_backtest_plausibility.py -m "not slow" --no-cov -q
 ```
 
-Expected: `38 passed` in about 10 seconds. The parity suite checks signal direction, multi-timeframe gating, leverage, and open-candle exclusion on in-memory data; the plausibility suite checks the gate that rejects lookahead-looking backtests.
+Expected: `44 passed, 1 deselected` in about 10 seconds. These run on in-memory data and check that the simulator replays the live MA Cluster signal function, that the live scan applies the BTC gate, that simulated entries, exits and costs match hand-calculated trades, and that lookahead-looking backtests are rejected.
 
 To run one paper-trading cycle with Binance API keys:
 
 ```bash
 cp .env.example .env   # fill in BINANCE_API_KEY and BINANCE_API_SECRET
-python -m quantbox.scalper --strategy vol_straddle --paper --once
+uv run python -m quantbox.scalper --strategy vol_straddle --paper --once
 ```
 
 This evaluates completed candles and logs signals without placing real orders. Run the full fast test suite anytime without credentials via `uv run pytest tests/ -v`.
@@ -62,7 +62,7 @@ This evaluates completed candles and logs signals without placing real orders. R
 
 API keys, Discord tokens, webhook URLs, and channel IDs are read exclusively from `.env` (gitignored). If required values are missing or left as `.env.example` placeholders (`your_...`), config validation refuses to start, including in `--paper` mode.
 
-Strategy parameters live in `quantbox/strategy/vol_straddle/config.py` (`VolStraddleConfig`), not `.env`.
+Strategy parameters live in `quantbox/strategy/vol_straddle/config.py` (`VolStraddleConfig`). Do not put them in `.env`: a `VS_*` variable there overrides the default without notice.
 
 ## Monitoring & CLI
 
@@ -77,6 +77,8 @@ python3 scripts/journal.py              # Today's trades and overall summary
 python3 scripts/journal.py symbols      # PnL ranking by symbol
 python3 scripts/journal.py last 10      # Last 10 trades
 python3 scripts/journal.py strategy     # Performance by strategy
+# journal.py reads live trades only. For paper trades:
+#   python3 scripts/query_journal.py --db data/journal_paper.sqlite
 ```
 
 ## Caveats
