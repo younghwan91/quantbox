@@ -3,11 +3,8 @@
 Validates:
   1. Config defaults: ma_cluster_btc_gate_enabled=True, ma_cluster_btc_ma_period_4h=50
   2. Strategy.on_bar tags _last_signal_source correctly (vr_directional vs ma_cluster vs none)
-  3. Gate blocks MA cluster LONG when BTC 4h below MA50
-  4. Gate allows MA cluster LONG when BTC 4h above MA50
-  5. Gate does NOT apply to MA cluster SHORT signals
-  6. Gate does NOT apply to VR squeeze signals (even if BTC below MA)
-  7. Scalper-level gate: signal zeroed out before entering candidates
+
+게이트 자체는 실제 `_scan_entries` 를 돌리는 `test_scan_gates.py` 가 검증한다.
 """
 
 from __future__ import annotations
@@ -108,67 +105,3 @@ class TestLastSignalSource:
         # Whether signal fires or not, it should never be tagged vr_directional
         src = strat._last_signal_source.get("SYM", "none")
         assert src in ("ma_cluster", "none")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  Gate logic (unit) — pure numpy
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-def _apply_gate(
-    signal: int,
-    signal_src: str,
-    btc_4h_close: np.ndarray,
-    period: int = 50,
-    gate_enabled: bool = True,
-) -> int:
-    """Replicate the gate logic from scalper._scan_entries for unit testing."""
-    if signal == 1 and gate_enabled and signal_src == "ma_cluster" and len(btc_4h_close) >= period:
-        btc_4h_ma = float(np.mean(btc_4h_close[-period:]))
-        btc_4h_cur = float(btc_4h_close[-1])
-        if btc_4h_cur < btc_4h_ma:
-            return 0  # blocked
-    return signal
-
-
-class TestGateLogic:
-    def test_blocks_long_when_btc_below_ma(self):
-        # BTC in downtrend: current < MA50
-        btc = np.linspace(100_000, 80_000, 100)  # 100 bars, declining
-        result = _apply_gate(signal=1, signal_src="ma_cluster", btc_4h_close=btc)
-        assert result == 0, "Gate should block LONG when BTC below MA50"
-
-    def test_allows_long_when_btc_above_ma(self):
-        # BTC in uptrend: current > MA50
-        btc = np.linspace(80_000, 100_000, 100)  # 100 bars, rising
-        result = _apply_gate(signal=1, signal_src="ma_cluster", btc_4h_close=btc)
-        assert result == 1, "Gate should allow LONG when BTC above MA50"
-
-    def test_does_not_block_short(self):
-        # Gate only applies to LONGs — shorts are fine during downtrend
-        btc = np.linspace(100_000, 80_000, 100)
-        result = _apply_gate(signal=-1, signal_src="ma_cluster", btc_4h_close=btc)
-        assert result == -1, "Gate should NOT block SHORT signals"
-
-    def test_does_not_apply_to_vr_directional(self):
-        # Gate only applies to MA cluster signals, not VR squeeze
-        btc = np.linspace(100_000, 80_000, 100)
-        result = _apply_gate(signal=1, signal_src="vr_directional", btc_4h_close=btc)
-        assert result == 1, "Gate should NOT block VR squeeze signals"
-
-    def test_gate_disabled(self):
-        btc = np.linspace(100_000, 80_000, 100)
-        result = _apply_gate(signal=1, signal_src="ma_cluster", btc_4h_close=btc, gate_enabled=False)
-        assert result == 1, "Disabled gate should pass all signals"
-
-    def test_insufficient_btc_data(self):
-        # Less than MA period available — gate cannot compute, should pass
-        btc = np.linspace(100_000, 80_000, 30)  # only 30 bars, need 50
-        result = _apply_gate(signal=1, signal_src="ma_cluster", btc_4h_close=btc, period=50)
-        assert result == 1, "Gate should pass when BTC data insufficient"
-
-    def test_btc_exactly_at_ma_is_allowed(self):
-        # BTC exactly at MA → not strictly below → allow
-        btc = np.full(100, 90_000.0)  # flat → current == MA
-        result = _apply_gate(signal=1, signal_src="ma_cluster", btc_4h_close=btc)
-        assert result == 1, "BTC exactly at MA should not be blocked (strictly < only)"
