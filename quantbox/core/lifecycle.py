@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from quantbox.core import scalper_state
 from quantbox.core.divergence_monitor import DivergenceMonitor
 from quantbox.core.heartbeat import Heartbeat
 from quantbox.core.rate_limiter import RateLimiter
@@ -97,7 +98,7 @@ def create_reliability_modules(
         modules["exposure_guard"] = None
 
     try:
-        inflight_path = Path("data/state/inflight_orders.json")
+        inflight_path = scalper_state.STATE_DIR / "inflight_orders.json"
         modules["inflight"] = InFlightTracker(persist_path=inflight_path)
     except Exception as e:
         logger.error(f"InFlightTracker init failed: {e}")

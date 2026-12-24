@@ -124,9 +124,9 @@ def _isolate_vol_straddle_env_file(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_state_file(tmp_path):
-    """Redirect scalper state file to tmp_path so tests never corrupt
-    the production state (data/state/scalper_state.json).
+def _isolate_state_file(tmp_path, monkeypatch):
+    """Redirect every state file (live, paper, in-flight orders) to tmp_path so tests
+    never corrupt the state of a bot running from this checkout.
 
     This is CRITICAL — without this, any test calling _sync_server_orders()
     or _save_state() would overwrite the live bot's position state.
@@ -134,16 +134,10 @@ def _isolate_state_file(tmp_path):
     import quantbox.scalper as _mod
     import quantbox.core.scalper_state as _state_mod
 
-    orig_file = _mod.STATE_FILE
-    orig_state_file = _state_mod.STATE_FILE
-    orig_state_dir = _state_mod.STATE_DIR
-    _state_mod.STATE_DIR = tmp_path
-    _state_mod.STATE_FILE = tmp_path / "scalper_state.json"
-    _mod.STATE_FILE = tmp_path / "scalper_state.json"
-    yield
-    _mod.STATE_FILE = orig_file
-    _state_mod.STATE_FILE = orig_state_file
-    _state_mod.STATE_DIR = orig_state_dir
+    monkeypatch.setattr(_state_mod, "STATE_DIR", tmp_path)
+    for mod in (_state_mod, _mod):
+        monkeypatch.setattr(mod, "STATE_FILE", tmp_path / "scalper_state.json")
+        monkeypatch.setattr(mod, "PAPER_STATE_FILE", tmp_path / "scalper_state_paper.json")
 
 
 @pytest.fixture(autouse=True)

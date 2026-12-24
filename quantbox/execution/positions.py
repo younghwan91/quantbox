@@ -476,6 +476,9 @@ class PositionMixin:
             cost = fill_qty * fill_price * self.vs_config.cost_per_side
             self._paper_balance -= cost
 
+        # 사이클 끝까지 미루면 그 사이 죽었을 때 거래소에만 있는 포지션이 된다.
+        self._save_state()
+
         # Print + log entry
         _side_str = "LONG" if signal == 1 else "SHORT"
         print(
@@ -1168,6 +1171,8 @@ class PositionMixin:
 
         self._trade_history.append(trade)
         self._journal.record(trade)
+        # 저널에 쓴 청산은 바로 state 에서도 지운다. 안 그러면 재시작 후 ghost 로 한 번 더 기록된다.
+        self._save_state()
 
         # v12.0: Exit diagnostic to JSONL
         _diag_logger.log_exit(self._cycle_count, datetime.now(timezone.utc).isoformat(), trade)

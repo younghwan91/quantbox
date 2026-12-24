@@ -556,21 +556,16 @@ class BracketMixin:
         """
         return self._check_trail_order_status(symbol, order_id)
 
-    def _lookup_actual_fill(
-        self: "ScalperProtocol",
-        symbol: str,
-        expected_qty: str,
-        order_type: str,
-    ) -> dict | None:
-        """Look up actual fill price/qty from recent account trades.
+    def _lookup_actual_fill(self: "ScalperProtocol", symbol: str, order: dict) -> dict | None:
+        """Look up the real fill price and quantity of a triggered algo order.
 
-        v12.5.1: Called after algo order TRIGGERED to get real execution
-        data instead of relying on triggerPrice as proxy.
+        알고 주문이 만든 실제 주문(`actualOrderId`)의 체결만 모아 가중평균한다. 주문 ID 가
+        응답에 없으면 방향·수량이 맞고 알고 주문 생성 이후인 체결만 인정한다. 못 찾으면 None —
+        같은 심볼의 다른 거래 가격을 쓰는 것보다 호출자의 actualPrice/triggerPrice 가 낫다.
 
         Args:
             symbol: Trading pair.
-            expected_qty: Expected fill quantity (from algo order).
-            order_type: 'STOP' or 'TAKE_PROFIT' to determine close side.
+            order: Algo order response (GET /fapi/v1/algoOrder).
 
         Returns:
             dict with 'price' and 'qty' if found, None otherwise.
@@ -578,31 +573,25 @@ class BracketMixin:
         if self.paper_mode:
             return None
         try:
-            recent_trades = self.client.futures_account_trades(
-                symbol=symbol,
-                limit=20,
-            )
-            if not recent_trades:
-                return None
-
-            # Find the most recent trade with realized PnL (reduce-only fill)
-            expected_q = float(expected_qty) if expected_qty else 0
-            for t in reversed(recent_trades):
-                rpnl = float(t.get("realizedPnl", "0"))
-                tqty = float(t.get("qty", "0"))
-                if rpnl != 0 and abs(tqty - expected_q) / max(expected_q, 1e-8) < 0.05:
-                    return {
-                        "price": float(t["price"]),
-                        "qty": tqty,
-                    }
-            # Broader fallback: any recent trade with realized PnL
-            for t in reversed(recent_trades):
-                rpnl = float(t.get("realizedPnl", "0"))
-                if rpnl != 0:
-                    return {
-                        "price": float(t["price"]),
-                        "qty": float(t.get("qty", "0")),
-                    }
+            trades = self.client.futures_account_trades(symbol=symbol, limit=100) or []
+            order_id = str(order.get("actualOrderId") or "")
+            if order_id:
+                fills = [t for t in trades if str(t.get("orderId")) == order_id]
+            else:
+                expected = float(order.get("actualQty") or order.get("quantity") or 0)
+                created = int(order.get("createTime") or 0)
+                fills = [
+                    t
+                    for t in trades
+                    if float(t.get("realizedPnl", "0")) != 0
+                    and abs(float(t.get("qty", "0")) - expected) <= expected * 0.05
+                    and t.get("side", order.get("side")) == order.get("side")
+                    and t.get("positionSide", order.get("positionSide")) == order.get("positionSide")
+                    and int(t.get("time") or 0) >= created
+                ][-1:]
+            qty = sum(float(t["qty"]) for t in fills)
+            if qty > 0:
+                return {"price": sum(float(t["price"]) * float(t["qty"]) for t in fills) / qty, "qty": qty}
         except Exception as e:
             logger.warning(f"[{symbol}] Failed to lookup actual fill: {e}")
         return None
@@ -657,11 +646,7 @@ class BracketMixin:
                 # v12.5.1: Get ACTUAL fill price/qty from account trades
                 # instead of using triggerPrice as proxy (which can differ
                 # by 0.1-0.5% from real execution during fast moves).
-                real_fill = self._lookup_actual_fill(
-                    symbol,
-                    actual_qty,
-                    resp.get("orderType", ""),
-                )
+                real_fill = self._lookup_actual_fill(symbol, resp)
                 if real_fill:
                     fill_price = real_fill["price"]
                     fill_qty = real_fill["qty"]
