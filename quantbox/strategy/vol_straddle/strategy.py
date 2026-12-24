@@ -526,8 +526,7 @@ class VolStraddleStrategy:
                 f"TF=4h {'LONG' if sig == 1 else 'SHORT'} "
                 f"spread={spread:.2f}% duration={dur} "
                 f"mom={mom_val:.6f} CW={cw_score}/3 ({cw_mult:.2f}x) "
-                f"SL={cfg.ma_cluster_sl * 100:.0f}% TP={cfg.ma_cluster_tp * 100:.0f}% "
-                f"leverage={cfg.ma_cluster_leverage:.0f}x"
+                f"SL={cfg.ma_cluster_sl * 100:.0f}% TP={cfg.ma_cluster_tp * 100:.0f}%"
             )
         return sig
 

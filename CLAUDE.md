@@ -5,10 +5,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project Overview
 
 QuantBox is a production algorithmic trading system for Binance USDT-M perpetual futures. It runs a multi-strategy portfolio sharing 10 slots:
-- **VR Directional (D_mom8)** — VR < 0.50 → momentum direction entry, signal ±1, 30x leverage
-- **VR Straddle (S_d8)** — VR squeeze → simultaneous long+short, signal 2, 30x leverage (disabled)
-- **MA Cluster Squeeze** — 4h SMA cluster breakout, 21x leverage
-- **Donchian (DC_vol50)** — 4h 50-bar channel breakout + volume spike 2.5×, 15x leverage (disabled by default)
+- **VR Directional (D_mom8)** — VR < 0.50 → momentum direction entry, signal ±1, 5x leverage
+- **MA Cluster Squeeze** — 4h SMA cluster breakout, 2.5x leverage
+- **Donchian (DC_vol50)** — 4h 50-bar channel breakout + volume spike 2.5×, 3.33x leverage (disabled by default)
+
+Leverage is risk-based: `risk_per_trade × max_concurrent / SL` (`execution/sizing.py`), then a conviction multiplier (VR, MA). `base_leverage` and `ma_cluster_leverage` do not set order size.
 
 This is a live system managing real capital — all rules exist because of past losses or bugs.
 
@@ -18,10 +19,9 @@ This is a live system managing real capital — all rules exist because of past 
 
 | `strategy_type` | Human Label | Signal | Leverage |
 |-----------------|-------------|--------|----------|
-| `vr_directional` | VR Directional | D_mom8 | 30x |
-| `vr_straddle` | VR Straddle | S_d8 | 30x |
-| `ma_cluster` | MA Cluster | — | 21x |
-| `donchian` | Donchian | DC_vol50 | 15x |
+| `vr_directional` | VR Directional | D_mom8 | 5x |
+| `ma_cluster` | MA Cluster | — | 2.5x |
+| `donchian` | Donchian | DC_vol50 | 3.33x |
 
 All canonical names are defined in `core/strategy_names.py`. Use `normalize_strategy_type()` to resolve old names.
 
@@ -32,7 +32,7 @@ Old names may appear in log files and historical data before this date:
 | Old Name | New Canonical | Context |
 |----------|--------------|---------|
 | `vr_squeeze` | `vr_directional` | Was used for D_mom8 directional entries |
-| `straddle` | `vr_straddle` | Was used for S_d8 straddle entries |
+| `straddle`, `vr_straddle` | `vr_directional` | S_d8 straddle entries (strategy removed) |
 | `vr_compression` | `vr_directional` | Was used in startup banner `entry_mode` |
 
 ## Build & Development Commands
@@ -98,7 +98,7 @@ All parameters live in `VolStraddleConfig` (`strategy/vol_straddle/config.py`), 
 ```python
 from quantbox.strategy.vol_straddle.config import VolStraddleConfig
 cfg = VolStraddleConfig()
-VR_LN = cfg.base_leverage / cfg.max_concurrent  # 30/10=3.0
+cost = cfg.round_trip_cost
 ```
 
 `pydantic-settings` makes `.env` values override `settings.py` defaults. Changing `settings.py` alone without updating `.env` has no effect.
@@ -116,7 +116,7 @@ Atomic JSON persistence via `core/scalper_state.py`: tmpfile → `os.replace()`.
 1. **No Mock Data** — backtests use only real Binance data. No `np.random` synthetic data.
 2. **Backtest-Live Parity** — backtest logic = live logic. No lookahead, no incomplete candles, no hardcoded params. Symbol loading uses `cfg.symbol_whitelist` (not `exclude_symbols`).
 3. **Test-Code Parity** — every feature needs pytest tests. Untested code = incomplete.
-4. **Execution Reality** — always account for fees (0.05%), funding, slippage (round-trip = 0.0008).
+4. **Execution Reality** — always account for fees (`cfg.fee_rate`), funding, slippage (`cfg.round_trip_cost`).
 5. **Code First** — read code/config before answering questions about parameters.
 
 ## Incident-Driven Rules (Absolute — violations cause real losses)
@@ -159,8 +159,7 @@ When modifying these files, always check the paired files:
 | `vol_straddle/config.py` | All backtest scripts, `.env` |
 | `scalper.py` trading logic | `trade_sim.py` parity |
 | `core/scalper_state.py` | `scalper.py`, `conftest.py`, state-related tests |
-| Any new module | `README.md` structure, `__init__.py`, test file, `AGENTS.md` |
-| `AGENTS.md` | `.github/skills/` cross-references for staleness |
+| Any new module | `docs/guide.md` structure, `__init__.py`, test file |
 
 ## Git Flow
 
@@ -194,34 +193,34 @@ Project-specific skills live in `.github/skills/*/SKILL.md`.
 
 Claude Code reads these automatically when triggered by keyword matching, or reference directly with `cat .github/skills/<skill-name>/SKILL.md`.
 
-### Current Priority Skills (5)
+### Current Priority Skills (6)
 
-1. **quantbox-incident-rules** (116 lines)
-   - Unified checklist for all 8 incident-driven rules
+1. **quantbox-incident-rules**
+   - Unified checklist for the incident-driven rules
    - Use: Before every production commit
    - Triggers: `leverage`, `reduce_only`, `CANCELED`, `rule #1-#8`, `SL missing`, `-2028`, `-1022`
 
-2. **quantbox-trade-event-sim** (122 lines)
+2. **quantbox-trade-event-sim**
    - Decision tree for canonical backtest engine (TradeEventSim vs VectorizedBacktest)
    - Use: When selecting backtest engine or considering reimplementation
    - Triggers: `trade sim`, `collect_trades`, `canonical`, `straddle backtest`, `reimplement`
 
-3. **quantbox-backtest-parity** (177 lines)
+3. **quantbox-backtest-parity**
    - Multi-TF parity diff workflow for debugging backtest vs live divergence
    - Use: When backtest results > 5% differ from live
    - Triggers: `parity`, `backtest divergence`, `live mismatch`, `lookahead`
 
-4. **quantbox-signal-development** (231 lines)
+4. **quantbox-signal-development**
    - 4-phase signal development workflow: data → engine selection → validation → backtest
    - Use: When creating new signals or debugging signal output
    - Triggers: `signal development`, `numba`, `signal generation`, `data download`, `backtest baseline`
 
-5. **quantbox-reconciliation-ghost** (240 lines)
+5. **quantbox-reconciliation-ghost**
    - Ghost position detection flowchart and recovery workflow
    - Use: When positions exist in state but not on exchange, or vice versa
    - Triggers: `ghost detection`, `reconciliation`, `orphan`, `counterpart SL`, `reverse ghost`, `exchange sync`
 
-6. **quantbox-live-ops-agent** (450+ lines)
+6. **quantbox-live-ops-agent**
    - Autonomous live session diagnostics: tmux capture, Binance API verification, discrepancy detection, strategy performance analysis, error/bug detection, remediation plan
    - Use: Morning desk check, post-deploy verification, drawdown investigation, weekly performance audit
    - Triggers: `live ops`, `trading audit`, `session audit`, `desk check`, `risk check`, `discrepancy`, `account audit`, `ops agent`

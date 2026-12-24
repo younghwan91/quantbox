@@ -47,7 +47,7 @@ BINANCE_TESTNET=false           # 테스트넷 사용 시 true
 
 > ⚠️ 전략 파라미터(SL, TP, leverage 등)는 `.env`가 아닌  
 > `quantbox/strategy/vol_straddle/config.py`에서 관리.  
-> `.env`는 인프라 설정(API 키, Discord)만 담당.
+> `.env`는 인프라 설정(API 키, Discord)만 담당. `VS_` 로 시작하는 환경변수는 코드 기본값을 덮어쓰므로 주의.
 
 ---
 
@@ -57,26 +57,26 @@ BINANCE_TESTNET=false           # 테스트넷 사용 시 true
 
 ```bash
 # Paper trading (시뮬레이션, 실제 주문 없음)
-python -m quantbox.scalper --strategy vol_straddle --paper
+uv run python -m quantbox.scalper --strategy vol_straddle --paper
 
 # 한 사이클 후 종료
-python -m quantbox.scalper --strategy vol_straddle --paper --once
+uv run python -m quantbox.scalper --strategy vol_straddle --paper --once
 
 # LIVE (실거래 — 주의!)
-python -m quantbox.scalper --strategy vol_straddle
+uv run python -m quantbox.scalper --strategy vol_straddle
 ```
 
 ### 3.2 데이터 캐시
 
 ```bash
-python -m quantbox.data.downloader --symbols BTCUSDT ETHUSDT --tf 15m 1h 4h
+uv run python scripts/download_15m_data.py   # 상위 30개 심볼, 15m 90일 (Binance API 키 필요)
 ```
 
 ### 3.3 백테스트
 
 ```bash
 # 기준 백테스트 (scaling_r38 baseline)
-python research/scaling_r38.py
+uv run python research/active/r31_r40/scaling_r38.py
 ```
 
 ---
@@ -114,7 +114,7 @@ Bot을 활성화하려면 `.env`에 `DISCORD_BOT_TOKEN`과 `DISCORD_CHANNEL_ID`�
 | `!pause` | 신규 진입 일시 정지 (기존 포지션 유지) |
 | `!resume` | 일시 정지 해제 |
 | `!close all` | 전체 포지션 즉시 청산 |
-| `!close N` | N번 슬롯만 청산 |
+| `!close N` | N번 포지션 청산. **0부터** 셉니다 (`!close 0` = `!status`의 첫 번째 포지션) |
 | `!stop` | 전체 청산 후 시스템 종료 |
 | `!help` | 명령어 목록 |
 
@@ -130,5 +130,5 @@ Bot을 활성화하려면 `.env`에 `DISCORD_BOT_TOKEN`과 `DISCORD_CHANNEL_ID`�
 - **Read (읽기)** ✓
 - IP 화이트리스트 권장
 
-> ⚠️ **Hedge Mode** (dualSidePosition)를 바이낸스 선물 계정 설정에서  
-> 수동으로 활성화해야 합니다 (S_d8 스트래들 작동 요건).
+> ⚠️ 실거래는 **Hedge Mode** (dualSidePosition)가 필요합니다. 봇이 시작할 때 자동으로 켜지만,  
+> 열린 포지션이나 주문이 있으면 바이낸스가 전환을 거부하므로 미리 켜 두세요.

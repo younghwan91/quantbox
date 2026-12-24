@@ -74,7 +74,7 @@ Flag any compound key appearing > 3 times (detected but never resolved).
 ```bash
 grep "Cycle #" "$LIVE_LOG" | tail -2
 ```
-Parse timestamps of last 2 cycle lines, compute gap. Flag if > 300s (aligned with Heartbeat stall threshold).
+Parse timestamps of last 2 cycle lines, compute gap. Cycles run every 15 minutes, so flag only if > 1200s.
 
 ### 5d. Process CPU
 ```bash

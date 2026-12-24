@@ -143,7 +143,7 @@ grep -oE "\-[0-9]{4}" "$LIVE_LOG" | sort | uniq -c | sort -rn | head -20
 ```
 
 For each error found:
-1. Classify by severity using error code reference (see `.github/skills/quantbox-live-session-monitor/SKILL.md` Section 3.2)
+1. Classify by severity using error code reference (see `.github/skills/quantbox-live-ops-agent/SKILL.md` Section 3.2)
 2. Check if it matches incident rules #1-#8 (see `.github/skills/quantbox-incident-rules/SKILL.md`)
 3. If traceback present, identify file:line and read the source code
 4. Determine if it's a known issue or novel bug
@@ -232,5 +232,5 @@ For each strategy, use a sub-section:
 3. **Always backup state** before modifying: `cp data/state/scalper_state.json data/state/scalper_state.json.pre_fix_backup`
 4. **Read code before suggesting fixes.** Check incident rules #1-#8 for known patterns.
 5. **Run tests after any code change:** `uv run pytest tests/ -v`
-6. Reference `.github/skills/quantbox-live-session-monitor/SKILL.md` for detailed health thresholds and fix procedures.
+6. Reference `.github/skills/quantbox-live-ops-agent/SKILL.md` for detailed health thresholds and fix procedures.
 7. Reference `.github/skills/quantbox-reconciliation-ghost/SKILL.md` for ghost position recovery workflows.

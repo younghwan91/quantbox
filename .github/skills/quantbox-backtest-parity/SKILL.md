@@ -34,22 +34,12 @@ delta_pct = abs(backtest_pnl - live_pnl) / live_pnl * 100
 If divergence > 5%, which TF caused it?
 
 ```python
-# Run backtest for each TF separately
-from quantbox.backtest.trade_sim import collect_trades
+from quantbox.backtest.trade_sim import TF_1h, TF_4h, TF_15m, TF_30m, collect_trades
 
-# 15m signals only
-trades_15m = collect_trades('SUIUSDT', klines_15m, signals_15m, cost=0.0008)
-pnl_15m = sum(t['pnl'] for t in trades_15m)
-
-# 1h signals only (requires resampling)
-trades_1h = collect_trades('SUIUSDT', klines_1h, signals_1h, cost=0.0008)
-pnl_1h = sum(t['pnl'] for t in trades_1h)
-
-# 4h signals only
-trades_4h = collect_trades('SUIUSDT', klines_4h, signals_4h, cost=0.0008)
-pnl_4h = sum(t['pnl'] for t in trades_4h)
-
-print(f"15m: {pnl_15m}, 1h: {pnl_1h}, 4h: {pnl_4h}")
+# cfg_dict and the data dicts: see the collect_trades docstring
+for tf in (TF_15m, TF_30m, TF_1h, TF_4h):
+    trades = collect_trades(cfg_dict, data_15m, data_1h, data_4h, "D_mom8", tf_group=[tf])
+    print(tf[0], len(trades), sum(t[3] for t in trades))
 # One TF will show large divergence
 ```
 
@@ -102,19 +92,7 @@ for i in range(warmup, len(klines)):
 
 Cost model mismatch causes 5-15% divergence.
 
-```python
-# Backtest cost model
-from quantbox.backtest.trade_sim import COST_STRADDLE
-backtest_cost = COST_STRADDLE  # Should be 0.0016
-
-# Live cost model
-from quantbox.strategy.vol_straddle.config import VolStraddleConfig
-cfg = VolStraddleConfig()
-live_cost = cfg.round_trip_cost * 2  # 4 sides (long+short entry+exit)
-
-# Must match
-assert backtest_cost == live_cost, f"Cost mismatch: {backtest_cost} vs {live_cost}"
-```
+Both sides must use `VolStraddleConfig().round_trip_cost`. Look for a literal `cost=` in the script, then compare the modelled cost with the fees and slippage of real fills in `data/journal.sqlite`.
 
 ### Step 6: Check Symbol Whitelist
 
