@@ -150,16 +150,21 @@ def _interpolate_balance_before_from_prev(conn: sqlite3.Connection, dry_run: boo
     """
     # id 순서로 정렬된 전체 rows 를 가져온다
     rows = conn.execute(
-        "SELECT id, balance_before, balance_after FROM trades ORDER BY exit_time, id"
+        "SELECT id, balance_before, balance_after, pnl_usd FROM trades ORDER BY exit_time, id"
     ).fetchall()
 
     updates: list[tuple[float, int]] = []
     prev_balance_after: float | None = None
 
-    for row_id, bal_before, bal_after in rows:
+    for row_id, bal_before, bal_after, pnl_usd in rows:
         if bal_before is None and prev_balance_after is not None:
-            updates.append((prev_balance_after, row_id))
+            bal_before = prev_balance_after
+            updates.append((bal_before, row_id))
         # 현재 레코드의 balance_after 를 다음 반복을 위해 보존
+        # balance_after 도 비어 있으면 손익을 더해 이어 간다. 안 그러면 연속된 NULL 행이
+        # 모두 같은 balance_before 를 받는다.
+        if bal_after is None and bal_before is not None and pnl_usd is not None:
+            bal_after = bal_before + pnl_usd
         if bal_after is not None:
             prev_balance_after = bal_after
 

@@ -46,7 +46,7 @@ Classify the session:
 ```bash
 tmux kill-session -t quantbox 2>/dev/null
 sleep 2
-tmux new-session -d -s quantbox -c /home/user/Documents/git/quantbox \
+tmux new-session -d -s quantbox -c "$(git rev-parse --show-toplevel)" \
   "uv run python -m quantbox.scalper --strategy vol_straddle"
 ```
 Wait 10s, verify process is running.

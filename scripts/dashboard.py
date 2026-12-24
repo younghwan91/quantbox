@@ -29,7 +29,9 @@ STATE_PAPER = _DATA / "state" / "scalper_state_paper.json"
 # Active paths — overridden per-render based on mode toggle
 DB = DB_LIVE
 STATE = STATE_LIVE
-REAL = "ABS(pnl_pct) < 10 AND symbol NOT LIKE 'TEST%' AND symbol NOT LIKE '%:%'"
+# |pnl_pct| 는 가격 변동률(%)이다. TP 가 20% 까지 가므로 10% 로 자르면 큰 수익 거래가 빠진다.
+# 50% 는 체결가 0 으로 기록된 -100% 같은 깨진 행만 거른다.
+REAL = "ABS(pnl_pct) < 50 AND symbol NOT LIKE 'TEST%' AND symbol NOT LIKE '%:%'"
 REFRESH = 30
 POSITIONS_TTL = 10
 
@@ -300,8 +302,9 @@ def load_state_pos_details() -> dict:
 
 
 @st.cache_data(ttl=28, show_spinner=False)
-def load_trades(_db_path: str = "") -> pd.DataFrame:
-    db = Path(_db_path) if _db_path else DB
+def load_trades(db_path: str) -> pd.DataFrame:
+    # 인자 이름이 _ 로 시작하면 Streamlit 이 캐시 키에서 빼서 LIVE/PAPER 가 섞인다.
+    db = Path(db_path)
     if not db.exists():
         return pd.DataFrame()
     conn = sqlite3.connect(db)

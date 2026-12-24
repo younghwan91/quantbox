@@ -27,7 +27,7 @@ pgrep -af "quantbox.scalper"
 
 3. Find and read the active log file:
 ```bash
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 echo "Log: $LIVE_LOG"
 echo "Age: $(( ($(date +%s) - $(stat -c %Y "$LIVE_LOG")) ))s"
@@ -39,13 +39,13 @@ echo "Age: $(( ($(date +%s) - $(stat -c %Y "$LIVE_LOG")) ))s"
 
 ### Phase 2: Exchange Ground Truth (Binance API)
 
-Run `PYTHONPATH=/home/user/Documents/git/quantbox python3 scripts/check_account.py` to get account balance and open positions from Binance.
+Run `PYTHONPATH=. python3 scripts/check_account.py` to get account balance and open positions from Binance.
 
-Then run `PYTHONPATH=/home/user/Documents/git/quantbox python3 scripts/check_positions.py` to get detailed position diagnostics with SL/TP verification.
+Then run `PYTHONPATH=. python3 scripts/check_positions.py` to get detailed position diagnostics with SL/TP verification.
 
 Also run these for deeper exchange data:
 ```bash
-cd /home/user/Documents/git/quantbox && python3 -c "
+cd "$(git rev-parse --show-toplevel)" && python3 -c "
 import json, os, time, hmac, hashlib, requests
 from dotenv import load_dotenv
 load_dotenv()
@@ -109,16 +109,16 @@ Read `data/state/scalper_state.json` and compare against exchange data from Phas
 
 Query `data/journal.sqlite` for performance metrics. Run:
 ```bash
-cd /home/user/Documents/git/quantbox && PYTHONPATH=. python3 scripts/journal.py
+cd "$(git rev-parse --show-toplevel)" && PYTHONPATH=. python3 scripts/journal.py
 ```
 ```bash
-cd /home/user/Documents/git/quantbox && PYTHONPATH=. python3 scripts/query_journal.py --by-symbol --by-reason --recent 20
+cd "$(git rev-parse --show-toplevel)" && PYTHONPATH=. python3 scripts/query_journal.py --by-symbol --by-reason --recent 20
 ```
 ```bash
-cd /home/user/Documents/git/quantbox && PYTHONPATH=. python3 scripts/query_journal.py --strategy vr_squeeze
+cd "$(git rev-parse --show-toplevel)" && PYTHONPATH=. python3 scripts/query_journal.py --strategy vr_directional
 ```
 ```bash
-cd /home/user/Documents/git/quantbox && PYTHONPATH=. python3 scripts/query_journal.py --strategy ma_cluster
+cd "$(git rev-parse --show-toplevel)" && PYTHONPATH=. python3 scripts/query_journal.py --strategy ma_cluster
 ```
 
 Analyze:
@@ -132,12 +132,12 @@ Analyze:
 
 Search the active log file for:
 ```bash
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 grep -E "ERROR|CRITICAL|FAIL|Exception|Traceback" "$LIVE_LOG" | tail -50
 ```
 ```bash
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 grep -oE "\-[0-9]{4}" "$LIVE_LOG" | sort | uniq -c | sort -rn | head -20
 ```

@@ -1,11 +1,15 @@
+# Template: replace /home/user/... and User= with your checkout and account before installing.
 [Unit]
 Description=QuantBox Vol Straddle Live Trading Bot
 After=network-online.target
 Wants=network-online.target
+# Give up after 5 starts in 5 minutes. systemd reads these only in [Unit].
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=notify
-User=young
+User=user
 WorkingDirectory=/home/user/Documents/git/quantbox
 EnvironmentFile=/home/user/.env.quantbox
 Environment="PATH=/home/user/Documents/git/quantbox/.venv/bin:/usr/local/bin:/usr/bin:/bin"
@@ -14,11 +18,9 @@ ExecStart=/home/user/Documents/git/quantbox/.venv/bin/python3 -m quantbox.scalpe
 # Watchdog: systemd kills if no ping in 20 min (15m bar wait = ~900s + 300s margin)
 WatchdogSec=1200
 
-# Auto-restart on crash with rate limiting
+# Auto-restart on crash (rate limit: StartLimit* above)
 Restart=on-failure
 RestartSec=30
-StartLimitBurst=5
-StartLimitIntervalSec=300
 
 # Log to journald
 StandardOutput=journal

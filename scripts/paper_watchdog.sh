@@ -2,16 +2,16 @@
 # Paper trading watchdog — runs every hour via cron
 # Checks health, restarts if dead, logs status
 #
-# Install: crontab -e → 0 * * * * /home/user/Documents/git/quantbox/scripts/paper_watchdog.sh
-# Logs: /home/user/Documents/git/quantbox/logs/watchdog.log
+# Install: crontab -e → 0 * * * * /path/to/quantbox/scripts/paper_watchdog.sh
+# Logs: <repo>/logs/watchdog.log
 
 set -euo pipefail
 
-PROJECT_DIR="/home/user/Documents/git/quantbox"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 LOG="$PROJECT_DIR/logs/watchdog.log"
 TMUX_SESSION="quantbox"
 LOG_DIR="$PROJECT_DIR/logs/bot/vol_straddle"
-STATE_FILE="$PROJECT_DIR/data/state/scalper_state_paper.json"
+STOP_WAIT_SECONDS=30
 
 mkdir -p "$(dirname "$LOG")"
 
@@ -19,24 +19,50 @@ log() {
     echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') | $1" >> "$LOG"
 }
 
-# ── Check if paper process is alive ──
-PAPER_PID=$(pgrep -f "quantbox.scalper.*--paper" || true)
+# PIDs of paper bots started from this checkout, space-separated.
+# `uv run python` leaves two processes (uv and python), so this is often more than one.
+paper_pids() {
+    local pid
+    for pid in $(pgrep -f "quantbox\.scalper.*--paper" || true); do
+        if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$PROJECT_DIR" ]; then
+            echo -n "$pid "
+        fi
+    done
+}
 
-if [ -z "$PAPER_PID" ]; then
-    log "DEAD — no paper process found. Restarting..."
-
-    # Check if tmux session exists
+start_bot() {
     if ! tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
         log "Creating tmux session $TMUX_SESSION"
         tmux new-session -d -s "$TMUX_SESSION"
     fi
-
-    # Find an available pane or create one
-    cd "$PROJECT_DIR"
-    tmux send-keys -t "$TMUX_SESSION" "cd $PROJECT_DIR && python -m quantbox.scalper --strategy vol_straddle --paper" Enter
+    tmux send-keys -t "$TMUX_SESSION" "cd '$PROJECT_DIR' && uv run python -m quantbox.scalper --strategy vol_straddle --paper" Enter
     sleep 5
+}
 
-    NEW_PID=$(pgrep -f "quantbox.scalper.*--paper" || true)
+# SIGTERM first so the bot can save state; SIGKILL if it is really hung.
+stop_bot() {
+    local signal pids
+    for signal in TERM KILL; do
+        pids=$(paper_pids)
+        [ -z "$pids" ] && return 0
+        # shellcheck disable=SC2086  # word splitting is wanted: one argument per PID
+        kill -s "$signal" $pids 2>/dev/null || true
+        for _ in $(seq 1 "$STOP_WAIT_SECONDS"); do
+            [ -z "$(paper_pids)" ] && return 0
+            sleep 1
+        done
+    done
+    return 1
+}
+
+# ── Check if paper process is alive ──
+PAPER_PID=$(paper_pids)
+
+if [ -z "$PAPER_PID" ]; then
+    log "DEAD — no paper process found. Restarting..."
+
+    start_bot
+    NEW_PID=$(paper_pids)
     if [ -n "$NEW_PID" ]; then
         log "RESTARTED — PID=$NEW_PID"
     else
@@ -46,7 +72,7 @@ if [ -z "$PAPER_PID" ]; then
 fi
 
 # ── Check log freshness ──
-PAPER_LOG=$(ls -t "$LOG_DIR"/scalper_paper_*.log 2>/dev/null | head -1)
+PAPER_LOG=$(ls -t "$LOG_DIR"/scalper_paper_*.log 2>/dev/null | head -1 || true)
 if [ -z "$PAPER_LOG" ]; then
     log "WARNING — no paper log found (PID=$PAPER_PID running)"
     exit 0
@@ -57,14 +83,12 @@ LOG_AGE=$(( $(date +%s) - $(stat -c %Y "$PAPER_LOG") ))
 if [ "$LOG_AGE" -gt 1800 ]; then
     # Log stale > 30 min — process might be hung
     log "STALE — log age=${LOG_AGE}s (>30min). Killing PID=$PAPER_PID and restarting..."
-    kill "$PAPER_PID" 2>/dev/null || true
-    sleep 3
-
-    cd "$PROJECT_DIR"
-    tmux send-keys -t "$TMUX_SESSION" "cd $PROJECT_DIR && python -m quantbox.scalper --strategy vol_straddle --paper" Enter
-    sleep 5
-
-    NEW_PID=$(pgrep -f "quantbox.scalper.*--paper" || true)
+    if ! stop_bot; then
+        log "RESTART FAILED — could not stop PID=$(paper_pids)"
+        exit 1
+    fi
+    start_bot
+    NEW_PID=$(paper_pids)
     if [ -n "$NEW_PID" ]; then
         log "RESTARTED — PID=$NEW_PID (was stale)"
     else
