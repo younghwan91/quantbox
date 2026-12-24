@@ -70,6 +70,8 @@ Strategy parameters live in `quantbox/strategy/vol_straddle/config.py` (`VolStra
 bash scripts/start_dashboard.sh start   # Streamlit dashboard at http://localhost:8501
 bash scripts/start_dashboard.sh status  # Check dashboard status
 bash scripts/start_dashboard.sh stop    # Stop dashboard
+# The dashboard has no login, so it listens on localhost only. From another machine:
+#   ssh -L 8501:localhost:8501 <server>
 
 python3 scripts/journal.py              # Today's trades and overall summary
 python3 scripts/journal.py symbols      # PnL ranking by symbol

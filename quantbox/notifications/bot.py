@@ -17,6 +17,7 @@ Discord 채팅창에서 실시간으로 트레이더를 제어한다.
 환경변수:
     DISCORD_BOT_TOKEN: Discord Bot 토큰 (필수)
     DISCORD_CHANNEL_ID: 명령을 수신할 채널 ID (필수)
+    DISCORD_ALLOWED_USER_IDS: 명령을 내릴 수 있는 사용자 ID, 쉼표로 구분 (권장)
 
 아키텍처:
     - discord.py Client가 별도 스레드에서 asyncio 이벤트 루프를 돌림
@@ -98,14 +99,16 @@ class TradingBot(discord.Client):
     Args:
         command_queue: 메인 스레드로 명령을 전달하는 큐.
         channel_id: 명령을 수신할 Discord 채널 ID.
+        allowed_user_ids: 명령을 내릴 수 있는 사용자 ID. 비어 있으면 채널의 모든 사람.
     """
 
-    def __init__(self, command_queue: queue.Queue, channel_id: int):
+    def __init__(self, command_queue: queue.Queue, channel_id: int, allowed_user_ids: frozenset[int] = frozenset()):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.command_queue = command_queue
         self.channel_id = channel_id
+        self.allowed_user_ids = allowed_user_ids
 
     async def on_ready(self):
         logger.info(f"Discord Bot connected as {self.user}")
@@ -122,8 +125,17 @@ class TradingBot(discord.Client):
         if message.channel.id != self.channel_id:
             return
 
+        # 웹훅과 다른 봇은 사람이 아니다. 알림 웹훅 URL 이 새도 명령은 내릴 수 없어야 한다.
+        if message.webhook_id is not None or message.author.bot:
+            return
+
         content = message.content.strip()
         if not content.startswith("!"):
+            return
+
+        if self.allowed_user_ids and message.author.id not in self.allowed_user_ids:
+            logger.warning(f"Discord command refused: user {message.author.id} is not in DISCORD_ALLOWED_USER_IDS")
+            await message.channel.send("⛔ 명령 권한이 없는 사용자입니다.")
             return
 
         parts = content.split()
@@ -235,11 +247,18 @@ class DiscordBotRunner:
     Args:
         token: Discord Bot 토큰.
         channel_id: 명령 수신 채널 ID.
+        allowed_user_ids: 명령을 내릴 수 있는 사용자 ID. 비어 있으면 채널의 모든 사람.
     """
 
-    def __init__(self, token: str, channel_id: int):
+    def __init__(self, token: str, channel_id: int, allowed_user_ids: frozenset[int] = frozenset()):
         self.token = token
         self.channel_id = channel_id
+        self.allowed_user_ids = allowed_user_ids
+        if not allowed_user_ids:
+            logger.warning(
+                "DISCORD_ALLOWED_USER_IDS 가 비어 있습니다 — 명령 채널에 글을 쓸 수 있는 사람은 "
+                "누구나 포지션을 청산하고 봇을 멈출 수 있습니다."
+            )
         self.command_queue: queue.Queue[BotCommand] = queue.Queue()
         self._bot: TradingBot | None = None
         self._thread: threading.Thread | None = None
@@ -268,6 +287,7 @@ class DiscordBotRunner:
         self._bot = TradingBot(
             command_queue=self.command_queue,
             channel_id=self.channel_id,
+            allowed_user_ids=self.allowed_user_ids,
         )
 
         try:
