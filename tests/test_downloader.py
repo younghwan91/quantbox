@@ -5,6 +5,7 @@ All external I/O (Binance client, cache) is mocked.
 
 from __future__ import annotations
 
+import importlib
 import time
 from datetime import datetime
 from unittest.mock import MagicMock
@@ -354,3 +355,18 @@ class TestGetLatestPrices:
         assert "AAVEUSDT" in prices
         assert "FAILUSDT" not in prices
         assert "ETHUSDT" in prices
+
+
+@pytest.mark.parametrize(
+    ("module", "args"),
+    [("scripts.download_extended_data", ()), ("scripts.download_mtf_data", ("4h",))],
+)
+def test_download_scripts_use_the_futures_downloader(module, args):
+    """두 스크립트는 예전에 자체 루프로 현물 봉을 받고 실패 구간을 건너뛰었다."""
+    download = importlib.import_module(module).download_symbol_chunked
+    client = MagicMock()
+    client.get_historical_klines.side_effect = [_make_klines(3, start_ms=START_MS), []] + [[]] * 200
+    df = download(client, "BTCUSDT", *args, START, END)
+    assert len(df) == 3
+    assert "Taker Buy Base" in df.columns
+    assert client.get_historical_klines.call_args.kwargs["klines_type"] is HistoricalKlinesType.FUTURES
