@@ -200,7 +200,6 @@ class CommandsMixin:
 
     def _cmd_stop(self: "ScalperProtocol") -> str:
         """!stop — Close all positions and shut down."""
-        self._stop_requested = True
         # Close all positions first
         positions = list(self.strategy.active_positions.keys())
         closed = 0
@@ -212,6 +211,20 @@ class CommandsMixin:
             price = float(price_arr[-1]) if price_arr is not None else 0.0
             if self._close_position(sym, "bot_stop", price):
                 closed += 1
+        remaining = list(self.strategy.active_positions)
+        if remaining:
+            # 청산이 실패한 포지션은 SL 도 없을 수 있다. 여기서 종료하면 지켜볼 프로세스가 없다.
+            self._paused = True
+            self._save_state()
+            names = ", ".join(remaining)
+            logger.error(f"Bot command: STOP refused — still open: {names}")
+            msg = (
+                f"🚨 종료하지 않았습니다. {closed}개 청산, 남은 포지션: {names}\n"
+                "신규 진입은 중지했고 기존 포지션은 계속 관리합니다. `!stop`을 다시 보내거나 거래소에서 직접 청산하세요."
+            )
+            self.discord.send(content=msg)  # 명령 응답은 30초가 지나면 버려진다
+            return msg
+        self._stop_requested = True
         self._save_state()
         logger.info(f"Bot command: STOP (closed {closed} positions)")
         return f"🛑 Stopping... Closed {closed} positions. Scalper will exit after this cycle."

@@ -92,13 +92,13 @@ class DivergenceMonitor:
 
         Args:
             stats: dict from TradeJournal.get_stats() — must have keys
-                   'n_trades', 'win_rate', 'profit_factor'.
+                   'n', 'wr', 'profit_factor'.
 
         Returns:
             DivergenceAlert if a threshold is breached and cooldown elapsed,
             else None.
         """
-        n = stats.get("n_trades", 0)
+        n = stats["n"]
         if n < self.min_trades:
             logger.debug("Divergence check skipped: n=%d < min=%d", n, self.min_trades)
             return None
@@ -108,7 +108,7 @@ class DivergenceMonitor:
             return None
 
         pf_live = stats.get("profit_factor", 0.0)
-        wr_live = stats.get("win_rate", 0.0)
+        wr_live = stats["wr"]
         ev_bp_live = stats.get("ev_bp", None)  # Optional: basis points per trade
 
         triggered: list[str] = []

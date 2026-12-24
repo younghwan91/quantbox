@@ -334,6 +334,7 @@ class BracketMixin:
         try:
             resp = self._algo_api.cancel_order(int(order_id))
             logger.info(f"[{symbol}] Server {label} cancelled: algoId={order_id} resp={resp}")
+            self._pending_cancels.pop(order_id, None)
             return True
         except BinanceAPIException as e:
             err_str = str(e)
@@ -348,12 +349,27 @@ class BracketMixin:
             ):
                 # Already cancelled, filled, or expired — OK
                 logger.debug(f"[{symbol}] Server {label} already gone: algoId={order_id} ({e})")
+                self._pending_cancels.pop(order_id, None)
                 return True
             logger.warning(f"[{symbol}] Failed to cancel server {label}: algoId={order_id} error={e}")
-            return False
         except Exception as e:
             logger.warning(f"[{symbol}] Unexpected error cancelling server {label}: algoId={order_id} error={e}")
-            return False
+        # 호출자는 곧 이 ID 를 잊는다. 남은 주문은 같은 심볼의 다음 포지션을 엉뚱한 가격에 닫을 수 있다.
+        self._pending_cancels[order_id] = [symbol, label]
+        return False
+
+    def _retry_pending_cancels(self: "ScalperProtocol") -> None:
+        """Retry cancels that failed earlier, except for orders a position uses again."""
+        in_use = {
+            str(pos.get(key))
+            for pos in self.strategy.active_positions.values()
+            for key in ("server_sl_order_id", "server_tp_order_id", "server_trail_order_id")
+        }
+        for order_id, (symbol, label) in list(self._pending_cancels.items()):
+            if order_id in in_use:
+                self._pending_cancels.pop(order_id)
+            else:
+                self._cancel_server_order(symbol, order_id, label)
 
     def _cancel_server_stop_loss(self: "ScalperProtocol", symbol: str, order_id: str) -> bool:
         """Cancel the server-side stop-loss.
