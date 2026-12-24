@@ -72,6 +72,7 @@ def _make_vs_scalper(
 
     # Default get_balance → paper balance
     scalper.get_balance = MagicMock(return_value=balance)
+    scalper._balance_fetch_ok = True
     scalper._save_state = MagicMock()
 
     return scalper

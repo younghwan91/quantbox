@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 
 import logging
 import time
-from datetime import datetime, timezone
 
 from binance.exceptions import BinanceAPIException
 
@@ -334,6 +333,7 @@ class BracketMixin:
         try:
             resp = self._algo_api.cancel_order(int(order_id))
             logger.info(f"[{symbol}] Server {label} cancelled: algoId={order_id} resp={resp}")
+            self._pending_cancels.pop(order_id, None)
             return True
         except BinanceAPIException as e:
             err_str = str(e)
@@ -348,12 +348,33 @@ class BracketMixin:
             ):
                 # Already cancelled, filled, or expired — OK
                 logger.debug(f"[{symbol}] Server {label} already gone: algoId={order_id} ({e})")
+                self._pending_cancels.pop(order_id, None)
                 return True
             logger.warning(f"[{symbol}] Failed to cancel server {label}: algoId={order_id} error={e}")
-            return False
         except Exception as e:
             logger.warning(f"[{symbol}] Unexpected error cancelling server {label}: algoId={order_id} error={e}")
-            return False
+        # 호출자는 곧 이 ID 를 잊는다. 남은 주문은 같은 심볼의 다음 포지션을 엉뚱한 가격에 닫을 수 있다.
+        self._pending_cancels[order_id] = [symbol, label]
+        return False
+
+    def _retry_pending_cancels(self: "ScalperProtocol", open_ids: set[str] | None) -> None:
+        """Retry cancels that failed earlier.
+
+        Args:
+            open_ids: 거래소에 열려 있는 알고 주문 ID. 조회에 실패했으면 None.
+        """
+        positions = self.strategy.active_positions
+        in_use = {
+            str(pos.get(key))
+            for pos in positions.values()
+            for key in ("server_sl_order_id", "server_tp_order_id", "server_trail_order_id")
+        }
+        without_sl = {to_api_symbol(key, pos) for key, pos in positions.items() if not pos.get("server_sl_order_id")}
+        for order_id, (symbol, label) in list(self._pending_cancels.items()):
+            if order_id in in_use or (open_ids is not None and order_id not in open_ids):
+                self._pending_cancels.pop(order_id)  # 다시 쓰는 주문이거나 이미 없는 주문
+            elif symbol not in without_sl:
+                self._cancel_server_order(symbol, order_id, label)
 
     def _cancel_server_stop_loss(self: "ScalperProtocol", symbol: str, order_id: str) -> bool:
         """Cancel the server-side stop-loss.
@@ -602,21 +623,16 @@ class BracketMixin:
         """
         return self._check_trail_order_status(symbol, order_id)
 
-    def _lookup_actual_fill(
-        self: "ScalperProtocol",
-        symbol: str,
-        expected_qty: str,
-        order_type: str,
-    ) -> dict | None:
-        """Look up actual fill price/qty from recent account trades.
+    def _lookup_actual_fill(self: "ScalperProtocol", symbol: str, order: dict) -> dict | None:
+        """Look up the real fill price and quantity of a triggered algo order.
 
-        v12.5.1: Called after algo order TRIGGERED to get real execution
-        data instead of relying on triggerPrice as proxy.
+        알고 주문이 만든 실제 주문(`actualOrderId`)의 체결만 모아 가중평균한다. 주문 ID 가
+        응답에 없으면 방향·수량이 맞고 알고 주문 생성 이후인 체결만 인정한다. 못 찾으면 None —
+        같은 심볼의 다른 거래 가격을 쓰는 것보다 호출자의 actualPrice/triggerPrice 가 낫다.
 
         Args:
             symbol: Trading pair.
-            expected_qty: Expected fill quantity (from algo order).
-            order_type: 'STOP' or 'TAKE_PROFIT' to determine close side.
+            order: Algo order response (GET /fapi/v1/algoOrder).
 
         Returns:
             dict with 'price' and 'qty' if found, None otherwise.
@@ -624,31 +640,30 @@ class BracketMixin:
         if self.paper_mode:
             return None
         try:
-            recent_trades = self.client.futures_account_trades(
-                symbol=symbol,
-                limit=20,
-            )
-            if not recent_trades:
-                return None
-
-            # Find the most recent trade with realized PnL (reduce-only fill)
-            expected_q = float(expected_qty) if expected_qty else 0
-            for t in reversed(recent_trades):
-                rpnl = float(t.get("realizedPnl", "0"))
-                tqty = float(t.get("qty", "0"))
-                if rpnl != 0 and abs(tqty - expected_q) / max(expected_q, 1e-8) < 0.05:
-                    return {
-                        "price": float(t["price"]),
-                        "qty": tqty,
-                    }
-            # Broader fallback: any recent trade with realized PnL
-            for t in reversed(recent_trades):
-                rpnl = float(t.get("realizedPnl", "0"))
-                if rpnl != 0:
-                    return {
-                        "price": float(t["price"]),
-                        "qty": float(t.get("qty", "0")),
-                    }
+            trades = self.client.futures_account_trades(symbol=symbol, limit=100) or []
+            order_id = str(order.get("actualOrderId") or "")
+            if order_id:
+                fills = [t for t in trades if str(t.get("orderId")) == order_id]
+            else:
+                expected = float(order.get("actualQty") or order.get("quantity") or 0)
+                created = int(order.get("createTime") or 0)
+                by_order: dict[str, list[dict]] = {}
+                for t in trades:
+                    if (
+                        float(t.get("realizedPnl", "0")) != 0
+                        and t.get("side", order.get("side")) == order.get("side")
+                        and t.get("positionSide", order.get("positionSide")) == order.get("positionSide")
+                        and int(t.get("time") or 0) >= created
+                    ):
+                        by_order.setdefault(str(t.get("orderId")), []).append(t)
+                # 한 주문이 여러 체결로 나뉠 수 있으므로 주문별 합으로 비교하고, 가장 최근 것을 쓴다
+                matches = [
+                    g for g in by_order.values() if abs(sum(float(t["qty"]) for t in g) - expected) <= expected * 0.05
+                ]
+                fills = matches[-1] if matches else []
+            qty = sum(float(t["qty"]) for t in fills)
+            if qty > 0:
+                return {"price": sum(float(t["price"]) * float(t["qty"]) for t in fills) / qty, "qty": qty}
         except Exception as e:
             logger.warning(f"[{symbol}] Failed to lookup actual fill: {e}")
         return None
@@ -703,11 +718,7 @@ class BracketMixin:
                 # v12.5.1: Get ACTUAL fill price/qty from account trades
                 # instead of using triggerPrice as proxy (which can differ
                 # by 0.1-0.5% from real execution during fast moves).
-                real_fill = self._lookup_actual_fill(
-                    symbol,
-                    actual_qty,
-                    resp.get("orderType", ""),
-                )
+                real_fill = self._lookup_actual_fill(symbol, resp)
                 if real_fill:
                     fill_price = real_fill["price"]
                     fill_qty = real_fill["qty"]
@@ -921,93 +932,3 @@ class BracketMixin:
             )
         else:
             logger.warning(f"[{symbol}] Trail SL ratchet FAILED — old SL preserved")
-
-    def _verify_algo_order_active(self: "ScalperProtocol", algo_id: str, symbol: str) -> str | None:
-        """Verify an algo order is still active on Binance.
-
-        Args:
-            algo_id: The algoId to query.
-            symbol: Trading symbol (for logging).
-
-        Returns:
-            "WORKING" if active, "EXPIRED"/"CANCELLED" if dead, None on query failure.
-        """
-        if self.paper_mode:
-            return "WORKING"
-        try:
-            resp = self._algo_api.get_order(int(algo_id))
-            # Response may vary — handle both dict and list
-            if isinstance(resp, dict):
-                return resp.get("algoStatus") or resp.get("status")
-            return None
-        except Exception as e:
-            logger.warning(f"[{symbol}] Algo order status query failed for {algo_id}: {e}")
-            return None
-
-    def _check_bracket_staleness(self: "ScalperProtocol") -> None:
-        """Check if any SL algo orders have expired or been cancelled.
-
-        Called each cycle from _sync_server_orders(). Detects externally cancelled
-        or expired SL orders so they can be re-placed by normal bracket repair logic.
-        """
-        if self.paper_mode:
-            return
-        for sym in list(self.strategy.active_positions):
-            pos = self.strategy._positions.get(sym)
-            if not pos:
-                continue
-            sl_oid = pos.get("server_sl_order_id")
-            if not sl_oid or str(sl_oid).startswith("paper_"):
-                continue
-            api_sym = to_api_symbol(sym, pos)
-            status = self._verify_algo_order_active(str(sl_oid), api_sym)
-            if status in ALGO_ORDER_DEAD_STATUSES:
-                logger.warning(f"[{sym}] SL algo order {sl_oid} is {status} — re-placing bracket")
-                pos["server_sl_order_id"] = None
-                # Bracket will be re-placed by the normal bracket repair logic
-                self.discord.send(content=f"⚠️ **[{sym}] SL 브라켓 {status}** — 재배치 예정")
-                pos["bracket_sl_verified_at"] = datetime.now(timezone.utc).isoformat()
-            elif status == "WORKING":
-                pos["bracket_sl_verified_at"] = datetime.now(timezone.utc).isoformat()
-
-    def _verify_ratchet(self: "ScalperProtocol", sym: str, pos: dict, expected_price: float) -> bool:
-        """Verify a ratchet SL update was accepted by Binance.
-
-        On failure: keeps old SL active + alerts. Does NOT force-close.
-        Force-close ONLY if no SL exists at all.
-
-        Args:
-            sym: Compound position key.
-            pos: Position dict.
-            expected_price: The trigger price of the newly placed ratchet SL.
-
-        Returns:
-            True if verified OK, False if verification failed or no SL at all.
-        """
-        sl_oid = pos.get("server_sl_order_id")
-        if not sl_oid:
-            # No SL at all — this IS the unprotected case
-            logger.critical(f"[{sym}] NO SL EXISTS after ratchet — force-closing position")
-            self.discord.send(content=f"🚨 **[{sym}] SL 없음** — 강제 청산")
-            return False
-
-        api_sym = to_api_symbol(sym, pos)
-        status = self._verify_algo_order_active(str(sl_oid), api_sym)
-        if status != "WORKING":
-            # Ratchet failed — keep old SL, alert
-            logger.warning(f"[{sym}] Ratchet verification failed: SL {sl_oid} status={status}. Keeping old SL.")
-            self.discord.send(content=f"⚠️ **[{sym}] 래칫 검증 실패** — 기존 SL 유지, status={status}")
-            return False
-
-        # Log ratchet history
-        pos.setdefault("_ratchet_history", [])
-        pos["_ratchet_history"].append(
-            {
-                "price": expected_price,
-                "time": datetime.now(timezone.utc).isoformat(),
-                "verified": True,
-            }
-        )
-        pos["last_ratchet_price"] = expected_price
-        pos["last_ratchet_at"] = datetime.now(timezone.utc).isoformat()
-        return True

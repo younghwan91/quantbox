@@ -113,7 +113,7 @@ class PositionMixin:
         notional = per_slot_capital * leverage
         logger.info(
             f"[{symbol}] {strategy_type}: risk-based leverage={leverage:.1f}x "
-            f"(risk={vs.risk_per_trade * 100:.0f}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
+            f"(risk={vs.risk_per_trade * 100:g}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
         )
 
         # ── R34 CW-Tier Conviction Sizing (VR only) ──
@@ -475,6 +475,9 @@ class PositionMixin:
         if self.paper_mode:
             cost = fill_qty * fill_price * self.vs_config.cost_per_side
             self._paper_balance -= cost
+
+        # 사이클 끝까지 미루면 그 사이 죽었을 때 거래소에만 있는 포지션이 된다.
+        self._save_state()
 
         # Print + log entry
         _side_str = "LONG" if signal == 1 else "SHORT"
@@ -1148,6 +1151,13 @@ class PositionMixin:
                     current_price,
                 )
 
+            if not pos.get("_close_failed_alerted"):
+                pos["_close_failed_alerted"] = True
+                sl_note = "서버 SL 유지" if pos.get("server_sl_order_id") else "⚠️ 서버 SL 없음"
+                self.discord.send(
+                    content=f"🚨 **[{symbol}] 청산 실패** ({reason}) — {sl_note}. 매 사이클 다시 시도합니다."
+                )
+
             return False
 
         # ── Successful close — NOW remove from state ──
@@ -1177,6 +1187,8 @@ class PositionMixin:
 
         self._trade_history.append(trade)
         self._journal.record(trade)
+        # 저널에 쓴 청산은 바로 state 에서도 지운다. 안 그러면 재시작 후 ghost 로 한 번 더 기록된다.
+        self._save_state()
 
         # v12.0: Exit diagnostic to JSONL
         _diag_logger.log_exit(self._cycle_count, datetime.now(timezone.utc).isoformat(), trade)

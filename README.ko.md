@@ -28,16 +28,16 @@ API 키나 시장 데이터 없이 백테스트·실거래 코드 일치 여부�
 ```bash
 git clone https://github.com/younghwan91/quantbox.git && cd quantbox
 uv sync --dev
-uv run pytest tests/test_backtest_live_parity.py tests/test_backtest_plausibility.py -m "not slow" --no-cov -q
+uv run pytest tests/test_sim_core_live_parity.py tests/test_scan_gates.py tests/test_fine_exit_mechanics.py tests/test_backtest_plausibility.py -m "not slow" --no-cov -q
 ```
 
-약 10초 안에 `38 passed`가 출력됩니다. 첫 번째 테스트는 메모리 내 데이터로 신호 방향, 멀티 타임프레임 게이팅, 레버리지, 진행 중 캔들 제외를 검증합니다. 두 번째 테스트는 룩어헤드가 의심되는 백테스트를 거르는 타당성 게이트를 확인합니다.
+약 10초 안에 `44 passed, 1 deselected`가 출력됩니다. 메모리 내 데이터로 네 가지를 확인합니다. 시뮬레이터가 실거래 MA Cluster 신호 함수를 그대로 재생하는지, 실거래 스캔이 BTC 게이트를 적용하는지, 시뮬레이션의 진입·청산·비용이 손으로 계산한 값과 같은지, 룩어헤드가 의심되는 백테스트를 거르는지입니다.
 
 Binance API 키로 페이퍼 트레이딩 1사이클을 실행하려면:
 
 ```bash
 cp .env.example .env   # BINANCE_API_KEY, BINANCE_API_SECRET 입력
-python -m quantbox.scalper --strategy vol_straddle --paper --once
+uv run python -m quantbox.scalper --strategy vol_straddle --paper --once
 ```
 
 마감된 캔들을 평가해 신호를 기록하며 실제 주문은 넣지 않습니다. 전체 빠른 테스트 스위트는 자격 증명 없이 `uv run pytest tests/ -v`로 실행합니다.
@@ -62,7 +62,7 @@ python -m quantbox.scalper --strategy vol_straddle --paper --once
 
 API 키, Discord 토큰, 웹훅 URL, 채널 ID는 git에 포함되지 않는 `.env` 파일에서만 읽습니다. 필수 값이 비어 있거나 `.env.example`의 자리표시자(`your_...`) 그대로면 `--paper` 모드를 포함해 시작을 거부합니다.
 
-전략 파라미터는 `.env`가 아닌 `quantbox/strategy/vol_straddle/config.py`(`VolStraddleConfig`)에서 관리합니다.
+전략 파라미터는 `.env`가 아닌 `quantbox/strategy/vol_straddle/config.py`(`VolStraddleConfig`)에서 관리합니다. `.env`에 `VS_*` 변수를 넣으면 코드 기본값을 조용히 덮어씁니다.
 
 ## 대시보드 및 CLI
 

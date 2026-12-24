@@ -66,11 +66,13 @@ class ReconciliationMixin:
         # to call get_order() individually. Only absent orders (potentially
         # FILLED/CANCELLED) require individual checks.
         open_algo_ids: set[str] = set()
+        listed = False
         try:
             resp = self._algo_api.list_open_orders()
             orders = resp.get("orders", []) if isinstance(resp, dict) else resp
             for o in orders:
                 open_algo_ids.add(str(o.get("algoId", "")))
+            listed = isinstance(resp, list) or "orders" in resp
         except Exception as e:
             # Fallback: if batch fetch fails, check every order individually
             logger.warning(f"list_open_orders failed ({e}), falling back to per-order checks")
@@ -503,6 +505,9 @@ class ReconciliationMixin:
                             self._save_state()
                         else:
                             logger.warning(f"[{sym}] BRACKET REPAIR: Trail failed")
+
+        # SL 복구가 끝난 뒤에 한다. 취소하지 못한 옛 SL 이 마지막 보호 수단일 수 있다.
+        self._retry_pending_cancels(open_algo_ids if listed else None)
 
     def _reconcile_positions(self: "ScalperProtocol") -> None:
         """Reconcile internal position state with exchange reality.

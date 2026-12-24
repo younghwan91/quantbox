@@ -11,6 +11,7 @@ This module provides:
 4. Circuit breaker after consecutive failures
 """
 
+import math
 import re
 import time
 import logging
@@ -39,6 +40,7 @@ class RateLimiter:
     _circuit_open: bool = False
     _circuit_open_until: float = 0.0
     _last_backoff_s: float = 0.0
+    _limited_until: float = 0.0
 
     def record_request(self, weight: int = 1) -> None:
         """Record an API request with its weight."""
@@ -61,6 +63,7 @@ class RateLimiter:
             remaining = self._circuit_open_until - time.monotonic()
             if remaining > 0:
                 logger.warning(f"Circuit breaker open — waiting {remaining:.1f}s")
+                remaining = min(remaining, self.max_backoff_s)  # A ban can last hours: never freeze the main loop
                 time.sleep(remaining)
                 return remaining
             else:
@@ -144,6 +147,31 @@ class RateLimiter:
             return True
         return False
 
+    def note_error(self, error: Exception) -> bool:
+        """Remember a rate-limit response so callers can stop sending optional requests.
+
+        Returns:
+            True if this error starts a new limited period.
+        """
+        # 문구로 판정하지 않는다: 네트워크 오류 문구에는 서명된 URL 이 들어 있어 "429" 가 우연히 나온다
+        if getattr(error, "status_code", None) not in (418, 429) and getattr(error, "code", None) != -1003:
+            return False
+        _, retry_after_s = self.parse_rate_limit_error(str(error))
+        was_limited = self.is_limited
+        until = time.monotonic() + (retry_after_s or self.max_backoff_s)
+        self._limited_until = max(self._limited_until, until)
+        return not was_limited
+
+    @property
+    def is_limited(self) -> bool:
+        """True while Binance told us to stop sending requests."""
+        return time.monotonic() < self._limited_until
+
+    @property
+    def limited_for_s(self) -> float:
+        """Seconds left in the limited period."""
+        return max(0.0, self._limited_until - time.monotonic())
+
     def _prune_window(self) -> None:
         """Remove entries older than 60 seconds."""
         cutoff = time.monotonic() - 60.0
@@ -157,7 +185,11 @@ class RateLimiter:
         Returns:
             (is_rate_limit, retry_after_seconds_or_None)
         """
-        if "429" in error_str or "Too Many Requests" in error_str:
+        # "Way too many requests; IP(...) banned until 1700000000000."
+        banned = re.search(r"banned until (\d{13})", error_str)
+        if banned:
+            return True, max(1, math.ceil(int(banned.group(1)) / 1000 - time.time()))
+        if "429" in error_str or "-1003" in error_str or "too many requests" in error_str.lower():
             match = re.search(r'Retry-After["\']?\s*[:=]\s*(\d+)', error_str)
             if match:
                 return True, int(match.group(1))

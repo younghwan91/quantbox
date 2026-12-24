@@ -38,3 +38,9 @@ jobs:
 
       - name: Mypy type check (SSoT config files)
         run: uv run mypy
+
+      - name: Repo guards (incident rules, research params, research reimpl)
+        run: |
+          uv run python scripts/check_incident_rules.py
+          git ls-files -z 'research/*.py' | xargs -0 uv run python scripts/check_research_params.py
+          git ls-files -z 'research/*.py' | xargs -0 uv run python scripts/check_research_reimpl.py

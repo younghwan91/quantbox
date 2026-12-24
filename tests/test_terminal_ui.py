@@ -259,3 +259,24 @@ class TestPrintSystemInfo:
         assert "PAPER" in captured.out
         assert "10,000.00" in captured.out
         assert "20 symbols" in captured.out
+
+    def test_banner_shows_what_the_bot_will_do(self, capsys):
+        """배너의 레버리지는 실제 사이징과 같고, 꺼진 트레일은 OFF 로 나온다."""
+        from types import SimpleNamespace
+
+        from quantbox.core.loop_mixin import LoopMixin
+        from quantbox.execution.sizing import risk_based_leverage
+        from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+
+        Color.disable()
+        cfg = VolStraddleConfig(ma_cluster_enabled=True, ma_cluster_trail_enabled=False)
+        LoopMixin._print_startup_banner(
+            SimpleNamespace(paper_mode=True, vs_config=cfg, strategy_name="vol_straddle"), 1000.0, 10
+        )
+        lines = capsys.readouterr().out.splitlines()
+        section = lines[next(i for i, line in enumerate(lines) if "Min Momentum" in line) :]
+        assert f"{risk_based_leverage(cfg.ma_cluster_sl, cfg):.1f}x" in next(x for x in section if "Leverage" in x)
+        assert "OFF" in next(x for x in section if "Trail" in x)
+        vr = next(x for x in lines if "risk=" in x)
+        assert f"{risk_based_leverage(cfg.d_sl, cfg):.1f}x" in vr
+        assert f"risk={cfg.risk_per_trade * 100:g}%" in vr

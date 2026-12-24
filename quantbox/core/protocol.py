@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from binance.client import Client as BinanceClient
 
+    from quantbox.core.rate_limiter import RateLimiter
     from quantbox.core.trade_journal import TradeJournal
     from quantbox.execution.algo_api import AlgoApiClient
     from quantbox.execution.recon_journal import ReconJournal
@@ -93,6 +94,8 @@ class ScalperProtocol(Protocol):
 
     # ── Session control ───────────────────────────────────────────────────
     _paused: bool
+    _pending_cancels: dict[str, list[str]]
+    _rate_limiter: RateLimiter | None
     _drawdown_halt: bool
     _stop_requested: bool
     _cycle_count: int
@@ -145,6 +148,10 @@ class ScalperProtocol(Protocol):
         """Return cached symbol metadata (step_size, tick_size, max_notional …)."""
         ...
 
+    def _cache_symbol_filters(self, info: dict[str, Any]) -> None:
+        """Store precision and filters from exchangeInfo in the symbol cache."""
+        ...
+
     def _preload_max_notional(self) -> None:
         """Bulk-preload max_notional for all symbols at session start."""
         ...
@@ -195,7 +202,7 @@ class ScalperProtocol(Protocol):
         """Cancel a server-side algo order by ID. Returns True on success or benign error."""
         ...
 
-    def _lookup_actual_fill(self, symbol: str, expected_qty: str, order_type: str) -> dict[str, Any] | None:
+    def _lookup_actual_fill(self, symbol: str, order: dict[str, Any]) -> dict[str, Any] | None:
         """Look up actual fill price/qty from recent account trades."""
         ...
 
@@ -224,6 +231,10 @@ class ScalperProtocol(Protocol):
     ) -> str | None:
         """Place server-side TP algo order; return algo order ID or None."""
         ...
+
+    def _note_api_error(self, error: Exception) -> None: ...
+
+    def _retry_pending_cancels(self, open_ids: set[str] | None) -> None: ...
 
     def _cancel_server_stop_loss(self, symbol: str, order_id: str) -> bool:
         """Cancel a server-side SL algo order. Returns True on success or benign error."""
@@ -284,18 +295,6 @@ class ScalperProtocol(Protocol):
 
     def _check_trail_regular(self, symbol: str, order_id: str) -> dict[str, Any] | None:
         """Check trail order status. Delegates to Algo API. Returns status dict or None."""
-        ...
-
-    def _verify_algo_order_active(self, algo_id: str, symbol: str) -> str | None:
-        """Verify an algo order is still active. Returns status string or None."""
-        ...
-
-    def _check_bracket_staleness(self) -> None:
-        """Check if any SL algo orders have expired or been cancelled."""
-        ...
-
-    def _verify_ratchet(self, sym: str, pos: dict, expected_price: float) -> bool:
-        """Verify a ratchet SL update was accepted. Returns True if OK."""
         ...
 
     def _check_order_filled(self, symbol: str, order_id: str) -> dict[str, Any] | None:

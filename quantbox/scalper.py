@@ -44,7 +44,6 @@ import time
 from datetime import datetime, timezone
 
 import numpy as np
-from binance.client import Client
 from binance.exceptions import BinanceAPIException
 from dotenv import load_dotenv
 
@@ -92,6 +91,7 @@ from quantbox.core.lifecycle import (
 )
 
 # ── Reliability modules (Phase 3 integration) ──
+from quantbox.core.binance_client import ThreadSafeClient as Client
 from quantbox.core.heartbeat import Heartbeat  # noqa: F401 (patched by tests)
 from quantbox.core.rate_limiter import RateLimiter
 from quantbox.core.sd_notify import sd_notify
@@ -202,6 +202,7 @@ class RubberBandScalper(
             self._bot_runner = DiscordBotRunner(
                 token=settings.discord_bot_token,
                 channel_id=settings.discord_channel_id,
+                allowed_user_ids=settings.discord_allowed_users,
             )
 
         # Paper trading state
@@ -220,6 +221,11 @@ class RubberBandScalper(
         # Process stability: consecutive error tracking and safe mode
         self._consecutive_errors: int = 0
         self._safe_mode: bool = False  # True = skip new entries, only manage existing
+        self._balance_fetch_ok: bool = False
+        self._restart_reconcile_pending: bool = False  # 시작 시 API 불통으로 건너뛴 재조정
+        self._universe_alerted: bool = False
+        # 취소에 실패한 알고 주문: algoId → [symbol, label]. 다음 동기화 때 다시 취소한다.
+        self._pending_cancels: dict[str, list[str]] = {}
 
         # Symbol info cache (avoid repeated exchange_info calls)
         self._symbol_info_cache: dict[str, dict] = {}
@@ -294,9 +300,12 @@ class RubberBandScalper(
                 if b["asset"] == "USDT":
                     val = float(b["balance"])
                     self._balance_fetch_ok = True
+                    if val > 0:
+                        self._last_known_balance = val
                     return val
         except Exception as e:
             logger.error(f"Balance fetch failed: {e}")
+            self._note_api_error(e)
         # T1-4: Mark stale — callers will block new entries on this flag
         self._balance_fetch_ok = False
         # v12.5.1: Return last known balance instead of 0.0 to prevent
@@ -306,6 +315,43 @@ class RubberBandScalper(
             return self._last_known_balance
         logger.critical("Balance fetch failed and no fallback available — new entries will be blocked")
         return 0.0
+
+    def _note_api_error(self, error: Exception) -> None:
+        """요청 한도 초과 응답이면 기억하고 처음 한 번만 알린다."""
+        if self._rate_limiter is None or self._rate_limiter.note_error(error) is not True:
+            return
+        wait_s = self._rate_limiter.limited_for_s
+        logger.critical(f"Binance rate limit — entry scans paused for {wait_s:.0f}s")
+        self.discord.send(
+            content=(
+                f"⛔ **바이낸스 요청 한도 초과** — {wait_s / 60:.0f}분 동안 신규 진입을 멈춥니다. "
+                "기존 포지션은 서버 SL/TP가 지킵니다."
+            )
+        )
+
+    def _refresh_universe(self) -> list[str] | None:
+        """심볼 목록을 새로 받는다. 실패하면 None — 호출자는 쓰던 목록을 유지한다."""
+        symbols = self.get_trading_symbols()
+        if symbols:
+            self._universe_alerted = False
+            return symbols
+        if not self._universe_alerted:
+            self._universe_alerted = True
+            self.discord.send(content="⚠️ **심볼 목록 갱신 실패** — 다음 사이클에 다시 시도합니다.")
+        return None
+
+    def _leave_safe_mode_if_healthy(self) -> None:
+        """잔고 조회까지 성공한 사이클 뒤에만 safe mode 를 푼다.
+
+        사이클은 API 오류를 대부분 삼키므로, 예외 없이 끝났다는 것만으로는 복구가 아니다.
+        """
+        if not self._safe_mode or not self._balance_fetch_ok:
+            return
+        self._safe_mode = False
+        logger.info("Safe mode deactivated: cycle completed and balance readable")
+        if self._restart_reconcile_pending:
+            self._restart_reconcile_pending = False
+            self._post_restart_reconcile()
 
     def _get_cycle_balance(self) -> float:
         """사이클당 1회 balance API 호출 캐시 — 중복 API 호출 방지."""
@@ -321,6 +367,12 @@ class RubberBandScalper(
         # v12.5.1: Track last known good balance for API failure fallback
         if balance > 0:
             self._last_known_balance = balance
+
+        # 잔고를 한 번도 못 읽었으면 0.0 이 온다. 그건 100% 손실이 아니라 "모름"이다 —
+        # 여기서 DD 를 계산하면 API 실패 한 번에 포지션을 전부 청산한다.
+        if balance <= 0 and not getattr(self, "_balance_fetch_ok", True):
+            logger.critical("Balance unknown — drawdown check skipped this cycle (existing halt state kept)")
+            return self._drawdown_halt
 
         # Update high water mark
         if balance > self._high_water_mark:
@@ -604,7 +656,7 @@ class RubberBandScalper(
                     if is_rate:
                         backoff = self._rate_limiter.record_failure(retry)
                         logger.warning(f"[{symbol}] Rate limit hit — backing off {backoff:.1f}s")
-                        time.sleep(backoff)
+                        time.sleep(min(backoff, self._rate_limiter.max_backoff_s))
             except Exception as e:
                 logger.warning(f"[{symbol}] RateLimiter failure detection failed: {e}")
             logger.error(f"[{symbol}] Order error: {e}")
@@ -913,6 +965,31 @@ class RubberBandScalper(
         if risk_blocked:
             return
 
+        # Safe mode 는 한 사이클이 오류 없이 끝나면 run() 이 해제한다.
+        if self._safe_mode:
+            logger.warning("⛔ Safe mode — skipping new entries this cycle")
+            return
+
+        # T1-4: Block new entries when balance is stale (API failure).
+        # G7 보다 먼저 본다: 한도가 잔고의 비율이라, 잔고를 0 으로 읽으면 작은 손실에도 자정까지 막힌다.
+        if not getattr(self, "_balance_fetch_ok", True):
+            logger.warning(
+                f"T1-4 Balance fetch FAILED — skipping new entries this cycle "
+                f"(using {'stale $' + str(round(balance, 2)) if balance > 0 else 'NO DATA'})"
+            )
+            if not getattr(self, "_balance_alert_sent", False):
+                self.discord.send(
+                    content=(
+                        f"⚠️ **잔고 조회 실패** — 이번 사이클 신규 진입 차단. "
+                        f"{'최종 잔고 $' + str(round(balance, 2)) + ' 사용 중' if balance > 0 else '잔고 불명 (0)'}. "
+                        f"거래소 API 확인 요망."
+                    )
+                )
+                self._balance_alert_sent = True
+            return
+
+        self._balance_alert_sent = False  # Reset alert flag on recovery
+
         # ── G7: Daily Loss Circuit Breaker ──
         if self.vs_config.daily_loss_limit_pct > 0:
             today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -947,24 +1024,11 @@ class RubberBandScalper(
                 logger.info(f"G7 DailyBreaker active: today PnL=${self._daily_realized_pnl:.2f}. Skipping new entries.")
                 return
 
-        # T1-4: Block new entries when balance is stale (API failure).
-        if not getattr(self, "_balance_fetch_ok", True):
-            logger.warning(
-                f"T1-4 Balance fetch FAILED — skipping new entries this cycle "
-                f"(using {'stale $' + str(round(balance, 2)) if balance > 0 else 'NO DATA'})"
-            )
-            if not getattr(self, "_balance_alert_sent", False):
-                self.discord.send(
-                    content=(
-                        f"⚠️ **잔고 조회 실패** — 이번 사이클 신규 진입 차단. "
-                        f"{'최종 잔고 $' + str(round(balance, 2)) + ' 사용 중' if balance > 0 else '잔고 불명 (0)'}. "
-                        f"거래소 API 확인 요망."
-                    )
-                )
-                self._balance_alert_sent = True
+        # 스캔은 심볼당 2회씩 조회한다. 보유 포지션 관리에 쓰는 조회는 막지 않는다.
+        if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
+            logger.warning("⛔ Binance rate limit — skipping new entries this cycle")
             return
 
-        self._balance_alert_sent = False  # Reset alert flag on recovery
         available_slots = self._cfg.max_concurrent - self.strategy.n_active
         if available_slots > 0:
             self._scan_entries(symbols, btc_close, balance, available_slots, btc_close_4h=btc_close_4h)
@@ -975,6 +1039,10 @@ class RubberBandScalper(
         self._check_divergence()
         if self.strategy.n_active > 0 or self._cycle_count % 4 == 0:
             self._log_summary(balance)
+        self._beat()
+
+    def _beat(self) -> None:
+        """사이클이 정상으로 끝났음을 기록한다."""
         try:
             if self._heartbeat is not None:
                 self._heartbeat.beat()
@@ -1004,6 +1072,7 @@ class RubberBandScalper(
 
         halt_stop, risk_blocked = self._check_risk_and_halt(balance)
         if halt_stop:
+            self._beat()  # 낙폭 중단도 정상 사이클이다. 빠지면 '루프 정지' 오경보가 난다
             return
 
         btc_close, btc_close_4h = self._sync_exchange()
@@ -1039,6 +1108,8 @@ class RubberBandScalper(
         n_bars_4h = 300 if _need_4h_extended else 100
 
         def _download_sym(sym: str) -> tuple:
+            if self._rate_limiter is not None and self._rate_limiter.is_limited is True:
+                return sym, None, None  # 스캔 도중 한도에 걸렸다
             r15 = self.download_klines(sym, n_bars, full=True)
             r4h = self.download_klines(sym, n_bars_4h, interval="4h", full=True)
             return sym, r15, r4h
@@ -1288,6 +1359,7 @@ class RubberBandScalper(
         if not api_ok:
             logger.critical("API connectivity gate FAILED after 3 retries. Entering safe mode.")
             self._safe_mode = True
+            self._restart_reconcile_pending = True
             self.discord.send(content="🚨 **API 연결 실패** — 3회 재시도 후 실패. Safe mode 진입. 신규 진입 중단.")
             return
 
@@ -1464,6 +1536,7 @@ class RubberBandScalper(
             "restart_count": self._restart_count,
             "last_restart_at": self._last_restart_at,
             "last_full_reconcile_at": self._last_full_reconcile_at,
+            "pending_cancels": self._pending_cancels,
         }
         # v14.0: Persist MA cluster cooldown for crash recovery.
         # Without this, a restart during an active cluster episode would
@@ -1632,6 +1705,10 @@ class RubberBandScalper(
             if sym in self.strategy._positions:
                 self.strategy._positions[sym]["bars_held"] = pos.get("bars_held", 0)
                 self.strategy._positions[sym]["best_pnl"] = pos.get("best_pnl", 0.0)
+                # 저널에 들어가는 값. open_position 이 재시작 시각과 현재 잔고로 새로 채우므로 되돌린다.
+                for key in ("opened_at", "worst_pnl", "balance_before"):
+                    if pos.get(key) is not None:
+                        self.strategy._positions[sym][key] = pos[key]
                 self.strategy._positions[sym]["partial_closed"] = pos.get("partial_closed", False)
                 # v12.3 PBT: Restore runner trailing state
                 # Without these, a restarted runner loses its breakeven
@@ -1679,6 +1756,8 @@ class RubberBandScalper(
             self._daily_loss_blocked = state.get("daily_loss_blocked", False)
             self._daily_realized_pnl = state.get("daily_realized_pnl", 0.0)
             self._daily_loss_date = state.get("daily_loss_date", "")
+
+        self._pending_cancels = dict(state.get("pending_cancels", {}))
 
         # Restore restart tracking
         self._restart_count = state.get("restart_count", 0)
@@ -1939,13 +2018,11 @@ class RubberBandScalper(
                     logger.error(f"Heartbeat stall check error: {e}")
 
                 # Refresh universe periodically
-                if time.monotonic() - last_universe_refresh > UNIVERSE_REFRESH_INTERVAL:
-                    symbols = self.get_trading_symbols()
-                    last_universe_refresh = time.monotonic()
-                    if not symbols:
-                        logger.warning("No symbols — retrying in 60s")
-                        time.sleep(60)
-                        continue
+                if not symbols or time.monotonic() - last_universe_refresh > UNIVERSE_REFRESH_INTERVAL:
+                    fresh = self._refresh_universe()
+                    if fresh:
+                        symbols = fresh
+                        last_universe_refresh = time.monotonic()
 
                 # Wait for next 15m bar close
                 self._wait_for_bar()
@@ -1955,9 +2032,7 @@ class RubberBandScalper(
 
                 # Reset error counter on successful cycle
                 self._consecutive_errors = 0
-                if self._safe_mode:
-                    self._safe_mode = False
-                    logger.info("Safe mode deactivated: successful cycle completed")
+                self._leave_safe_mode_if_healthy()
 
                 # Auto-reset restart_count after 16 consecutive clean cycles
                 self._clean_cycles_count += 1
@@ -2088,7 +2163,12 @@ def main():
     )
     args = parser.parse_args()
 
-    setup_logging(strategy_name=args.strategy, paper_mode=args.paper, git_commit=GIT_COMMIT)
+    setup_logging(
+        strategy_name=args.strategy,
+        paper_mode=args.paper,
+        git_commit=GIT_COMMIT,
+        max_age_days=get_settings().state_max_log_age_days,
+    )
 
     vs_config = VolStraddleConfig(**({"max_concurrent": args.max_slots} if args.max_slots is not None else {}))
 

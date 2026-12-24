@@ -71,6 +71,7 @@ def scalper_paper(monkeypatch):
         bot = RubberBandScalper(paper_mode=True, strategy_name="vol_straddle")
         bot._initial_balance = 1000.0
         bot._high_water_mark = 1000.0
+        bot._balance_fetch_ok = True  # 테스트들이 get_balance 를 대역으로 바꾼다
         yield bot
 
 

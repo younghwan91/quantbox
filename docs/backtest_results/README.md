@@ -20,7 +20,9 @@ docs/backtest_results/
 
 파일 이름의 날짜 순으로 `ls | sort`만 해도 시간 순 정렬 완성.
 
-## 현재 정식 배포 수치 (v14.17.0 — r73 trail, 2026-03-13)
+## 2026-03 당시 배포 수치 (v14.17.0 — r73 trail, 과거 기록)
+
+> S_d8 Straddle은 이후 제거됐습니다. 현재 전략과 설정은 [STRATEGIES.md](../STRATEGIES.md)를 보세요.
 
 > **canonical 리포트:** `docs/backtest_results/202603/` r73 trail-aware sim  
 > 3전략 combined trail: S_d8 dominant (82.4% 슬롯), MA 독립 (94.5%), D_mom8 cherry-pick (11.3%)

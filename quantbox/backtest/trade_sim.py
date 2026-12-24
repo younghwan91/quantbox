@@ -54,30 +54,16 @@ def get_trade_sim_config() -> dict:
     G4 parity fix: called per-invocation instead of cached at module load.
     Returns a dict with cost, warmup, max_hold, and TF tuples.
     """
-    try:
-        from quantbox.strategy.vol_straddle.config import VolStraddleConfig
+    from quantbox.strategy.vol_straddle.config import VolStraddleConfig
 
-        cfg = VolStraddleConfig()
-        cost_dir = cfg.round_trip_cost
-        w15 = cfg.warmup_15m
-        w30 = cfg.warmup_30m
-        w1h = int(cfg.warmup_15m / 4)
-        w4h = int(cfg.warmup_15m / 16) + 1
-        mh15 = cfg.max_hold_15m
-        mh30 = cfg.max_hold_30m
-        mh1h = cfg.max_hold_1h
-        mh4h = cfg.max_hold_4h
-    except Exception:
-        cost_dir = 0.0008
-        w15, w30, w1h, w4h = 200, 100, 50, 13
-        mh15, mh30, mh1h, mh4h = 192, 96, 48, 12
-
+    # 설정을 못 읽으면 그대로 실패한다. 예전에는 조용히 낡은 비용(0.0008)으로 계산했다.
+    cfg = VolStraddleConfig()
     return {
-        "cost_directional": cost_dir,
-        "tf_15m": ("15m", 1, w15, mh15),
-        "tf_30m": ("30m", 2, w30, mh30),
-        "tf_1h": ("1h", 4, w1h, mh1h),
-        "tf_4h": ("4h", 16, w4h, mh4h),
+        "cost_directional": cfg.round_trip_cost,
+        **{
+            f"tf_{tf}": (tf, ratio, cfg.get_warmup(tf), cfg.get_max_hold(tf))
+            for tf, ratio in (("15m", 1), ("30m", 2), ("1h", 4), ("4h", 16))
+        },
     }
 
 
@@ -812,6 +798,8 @@ def portfolio_sim_with_details(
         #  라이브가 허용했을 진입을 부당하게 막게 된다.)
         if daily_loss:
             day = entry // BARS_PER_DAY_15M
+            # 진입 순서로 돌므로 지난날의 손익은 다시 쓰이지 않는다 (매번 전부 훑으면 O(n²))
+            realized = [r for r in realized if r[0] // BARS_PER_DAY_15M >= day]
             if day != _blocked_day:
                 day_loss = sum(v for eb, v in realized if eb <= entry and eb // BARS_PER_DAY_15M == day)
                 # 손익이 자기자본 대비 **비율**이므로 balance=1.0으로 넘긴다.

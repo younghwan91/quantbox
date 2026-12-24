@@ -62,27 +62,27 @@ _LEGACY_STALE_ALLOWED: set[str] = {
 # ──────────────────────────────────────────────────────────────────────────────
 _PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (
-        re.compile(r"^\s*VR_LN\s*=\s*([\d.]+)\s*$"),
+        re.compile(r"^\s*VR_LN\s*=\s*([\d.]+)\s*(?:#.*)?$"),
         "VR_LN",
         "Hardcoded VR_LN. Use: VR_LN = cfg.base_leverage / cfg.max_concurrent",
     ),
     (
-        re.compile(r"^\s*MA_LN\s*=\s*([\d.]+)\s*$"),
+        re.compile(r"^\s*MA_LN\s*=\s*([\d.]+)\s*(?:#.*)?$"),
         "MA_LN",
         "Hardcoded MA_LN. Use: MA_LN = cfg.ma_cluster_leverage / cfg.max_concurrent",
     ),
     (
-        re.compile(r"^\s*LN\s*=\s*([\d.]+)\s*$"),
+        re.compile(r"^\s*LN\s*=\s*([\d.]+)\s*(?:#.*)?$"),
         "LN",
         "Hardcoded LN. Use: LN = cfg.base_leverage / cfg.max_concurrent",
     ),
     (
-        re.compile(r"['\"]d_tp['\"]:\s*(0\.\d+)"),
+        re.compile(r"(?:['\"]d_tp['\"]\s*:|(?:^|[(,])\s*d_tp\s*=(?=\s*0\.\d+\s*(?:[,)#]|$)))\s*(0\.\d+)"),
         "d_tp",
         "Hardcoded d_tp value. Use: 'tp': cfg.d_tp (or cfg.s_tp for straddle)",
     ),
     (
-        re.compile(r"['\"]d_sl['\"]:\s*(0\.\d+)"),
+        re.compile(r"(?:['\"]d_sl['\"]\s*:|(?:^|[(,])\s*d_sl\s*=(?=\s*0\.\d+\s*(?:[,)#]|$)))\s*(0\.\d+)"),
         "d_sl",
         "Hardcoded d_sl value. Use: 'd_sl': cfg.d_sl",
     ),

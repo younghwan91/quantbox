@@ -2,7 +2,6 @@
 """
 Extended 15m data download — 365 days (1 year) for long-term strategy validation.
 
-Downloads in monthly chunks to avoid memory issues and provides progress tracking.
 Saves directly to data/cache_extended/ to avoid overwriting existing 90-day cache.
 
 Usage:
@@ -14,7 +13,6 @@ import sys
 import json
 import gzip
 import pickle
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -36,8 +34,8 @@ TOP_COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
     "DOGEUSDT", "ADAUSDT", "TRXUSDT", "AVAXUSDT", "LINKUSDT",
     "SUIUSDT", "TONUSDT", "XLMUSDT", "DOTUSDT", "HBARUSDT",
-    "LTCUSDT", "SHIBUSDT", "BCHUSDT", "UNIUSDT", "NEARUSDT",
-    "APTUSDT", "PEPEUSDT", "ICPUSDT", "AAVEUSDT", "FETUSDT",
+    "LTCUSDT", "1000SHIBUSDT", "BCHUSDT", "UNIUSDT", "NEARUSDT",
+    "APTUSDT", "1000PEPEUSDT", "ICPUSDT", "AAVEUSDT", "FETUSDT",
     "FILUSDT", "ARBUSDT", "ATOMUSDT", "OPUSDT", "INJUSDT"
 ]
 
@@ -45,61 +43,18 @@ OUTPUT_DIR = Path("data/cache_extended")
 
 
 def download_symbol_chunked(client, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
-    """Download klines in 30-day chunks to handle rate limits and memory."""
-    from binance.client import Client
-    
-    all_dfs = []
-    chunk_start = start
-    chunk_size = timedelta(days=30)
-    
-    while chunk_start < end:
-        chunk_end = min(chunk_start + chunk_size, end)
-        start_ms = int(chunk_start.timestamp() * 1000)
-        end_ms = int(chunk_end.timestamp() * 1000)
-        
-        klines = []
-        current_ms = start_ms
-        
-        while current_ms < end_ms:
-            try:
-                batch = client.get_historical_klines(
-                    symbol=symbol,
-                    interval=INTERVAL,
-                    start_str=str(current_ms),
-                    end_str=str(end_ms),
-                    limit=1000
-                )
-                if not batch:
-                    break
-                klines.extend(batch)
-                current_ms = batch[-1][6] + 1  # Close time + 1ms
-                time.sleep(0.1)  # Rate limit
-            except Exception as e:
-                print(f"  ⚠ Error at {datetime.utcfromtimestamp(current_ms/1000)}: {e}")
-                time.sleep(2)
-                current_ms += 15 * 60 * 1000 * 1000  # Skip ahead
-        
-        if klines:
-            columns = [
-                'Open Time', 'Open', 'High', 'Low', 'Close', 'Volume',
-                'Close Time', 'Quote Asset Volume', 'Number of Trades',
-                'Taker Buy Base', 'Taker Buy Quote', 'Ignore'
-            ]
-            df = pd.DataFrame(klines, columns=columns)
-            df = df.astype(float)
-            df['Open Time'] = pd.to_datetime(df['Open Time'], unit='ms')
-            df.set_index('Open Time', inplace=True)
-            all_dfs.append(df)
-        
-        chunk_start = chunk_end
-    
-    if not all_dfs:
+    """Download closed USDT-M futures klines. Empty if any batch keeps failing."""
+    from quantbox.core.config import Config
+    from quantbox.data.downloader import DataDownloader
+
+    df = DataDownloader(client, Config()).download_klines(symbol, INTERVAL, start, end, use_cache=False)
+    if df is None:
         return pd.DataFrame()
-    
-    result = pd.concat(all_dfs)
-    result = result[~result.index.duplicated(keep='first')]
-    result.sort_index(inplace=True)
-    return result
+    # Column names used by the existing cache files
+    return df.rename(columns={
+        'Taker Buy Base Asset Volume': 'Taker Buy Base',
+        'Taker Buy Quote Asset Volume': 'Taker Buy Quote',
+    })
 
 
 def main():

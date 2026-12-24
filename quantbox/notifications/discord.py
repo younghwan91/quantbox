@@ -54,6 +54,7 @@ class DiscordNotifier:
     # Fallback file for alerts that couldn't reach Discord
     _fallback_path: Path = Path("logs/alerts/missed_alerts.jsonl")
     _fallback_enabled: bool = True
+    MAX_RETRY_WAIT_S = 5.0
     MAX_FALLBACK_ALERT_SIZE_MB: int = 5
 
     def __init__(self, webhook_url: str | None = None):
@@ -94,15 +95,21 @@ class DiscordNotifier:
                     retry_after = float(r.json().get("retry_after", 1))
                 except Exception:
                     retry_after = 1.0
-                time.sleep(retry_after)
-                r = requests.post(self.webhook_url, json=data, timeout=5)
+                # 매매 루프에서 호출되므로 오래 기다리지 않는다. 못 보낸 알림은 파일에 남는다
+                if retry_after <= self.MAX_RETRY_WAIT_S:
+                    time.sleep(retry_after)
+                    r = requests.post(self.webhook_url, json=data, timeout=5)
 
-            return r.status_code == 204
+            if r.status_code == 204:
+                return True
+            logger.warning(f"Discord notification rejected: HTTP {r.status_code}")
         except Exception as e:
-            logger.warning(f"Discord notification failed: {e}")
-            if embed is not None and self._fallback_enabled:
-                self._write_fallback(embed)
-            return False
+            # requests 예외 문구에는 토큰이 든 웹훅 URL 이 통째로 들어간다
+            logger.warning(f"Discord notification failed: {type(e).__name__}")
+        # 텍스트 알림(SAFE MODE, DRAWDOWN HALT 등)도 사라지지 않게 남긴다
+        if self._fallback_enabled:
+            self._write_fallback(embed if embed is not None else {"title": content, "color": COLOR_YELLOW})
+        return False
 
     def _write_fallback(self, embed: dict) -> None:
         """Write a failed Discord embed to the fallback JSONL file.
