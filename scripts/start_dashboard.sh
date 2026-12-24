@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # QuantBox Dashboard 시작/중지 스크립트
 # 사용: ./scripts/start_dashboard.sh [start|stop|status]
+#
+# 로그인이 없고 잔고·포지션이 보이므로 기본은 이 컴퓨터에서만 열린다.
+# 다른 기기에서 보려면:  ssh -L 8501:localhost:8501 <서버>
+# 믿을 수 있는 네트워크 전체에 열려면:  DASHBOARD_HOST=0.0.0.0 ./scripts/start_dashboard.sh start
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 PID_FILE="$PROJECT_DIR/logs/dashboard.pid"
 LOG_FILE="$PROJECT_DIR/logs/dashboard.log"
 PORT=8501
+HOST="${DASHBOARD_HOST:-127.0.0.1}"
 
 start() {
     if [ -f "$PID_FILE" ]; then
@@ -23,7 +28,7 @@ start() {
     nohup uv run streamlit run scripts/dashboard.py \
         --server.port "$PORT" \
         --server.headless true \
-        --server.address 0.0.0.0 \
+        --server.address "$HOST" \
         > "$LOG_FILE" 2>&1 &
 
     DASHBOARD_PID=$!
@@ -31,10 +36,13 @@ start() {
     sleep 2
 
     if [ -d "/proc/$DASHBOARD_PID" ]; then
-        LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
         echo "✅ 대시보드 시작됨 (PID=$DASHBOARD_PID)"
-        echo "   → http://localhost:$PORT  (이 컴퓨터)"
-        echo "   → http://$LOCAL_IP:$PORT  (같은 네트워크)"
+        echo "   → http://localhost:$PORT"
+        if [ "$HOST" = "127.0.0.1" ]; then
+            echo "   다른 기기에서 보기: ssh -L $PORT:localhost:$PORT <이 서버>"
+        else
+            echo "   ⚠️ $HOST:$PORT 로 열림 — 이 네트워크의 누구나 로그인 없이 볼 수 있습니다"
+        fi
     else
         echo "❌ 시작 실패. 로그 확인: tail -20 $LOG_FILE"
     fi
@@ -58,10 +66,8 @@ status() {
     if [ -f "$PID_FILE" ]; then
         EXISTING_PID=$(cat "$PID_FILE")
         if [ -n "$EXISTING_PID" ] && [ -d "/proc/$EXISTING_PID" ]; then
-            LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
             echo "✅ 실행 중 (PID=$EXISTING_PID)"
             echo "   → http://localhost:$PORT"
-            echo "   → http://$LOCAL_IP:$PORT"
             return
         fi
     fi

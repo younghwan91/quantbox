@@ -99,7 +99,8 @@ class DiscordNotifier:
 
             return r.status_code == 204
         except Exception as e:
-            logger.warning(f"Discord notification failed: {e}")
+            # requests 예외 문구에는 토큰이 든 웹훅 URL 이 통째로 들어간다
+            logger.warning(f"Discord notification failed: {type(e).__name__}")
             if embed is not None and self._fallback_enabled:
                 self._write_fallback(embed)
             return False

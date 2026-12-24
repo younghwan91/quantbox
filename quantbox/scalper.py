@@ -203,6 +203,7 @@ class RubberBandScalper(
             self._bot_runner = DiscordBotRunner(
                 token=settings.discord_bot_token,
                 channel_id=settings.discord_channel_id,
+                allowed_user_ids=settings.discord_allowed_users,
             )
 
         # Paper trading state
