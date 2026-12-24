@@ -295,6 +295,8 @@ class RubberBandScalper(
                 if b["asset"] == "USDT":
                     val = float(b["balance"])
                     self._balance_fetch_ok = True
+                    if val > 0:
+                        self._last_known_balance = val
                     return val
         except Exception as e:
             logger.error(f"Balance fetch failed: {e}")
@@ -322,6 +324,12 @@ class RubberBandScalper(
         # v12.5.1: Track last known good balance for API failure fallback
         if balance > 0:
             self._last_known_balance = balance
+
+        # 잔고를 한 번도 못 읽었으면 0.0 이 온다. 그건 100% 손실이 아니라 "모름"이다 —
+        # 여기서 DD 를 계산하면 API 실패 한 번에 포지션을 전부 청산한다.
+        if balance <= 0 and not getattr(self, "_balance_fetch_ok", True):
+            logger.critical("Balance unknown — drawdown check skipped this cycle (existing halt state kept)")
+            return self._drawdown_halt
 
         # Update high water mark
         if balance > self._high_water_mark:
@@ -1623,6 +1631,10 @@ class RubberBandScalper(
             if sym in self.strategy._positions:
                 self.strategy._positions[sym]["bars_held"] = pos.get("bars_held", 0)
                 self.strategy._positions[sym]["best_pnl"] = pos.get("best_pnl", 0.0)
+                # 저널에 들어가는 값. open_position 이 재시작 시각과 현재 잔고로 새로 채우므로 되돌린다.
+                for key in ("opened_at", "worst_pnl", "balance_before"):
+                    if pos.get(key) is not None:
+                        self.strategy._positions[sym][key] = pos[key]
                 self.strategy._positions[sym]["partial_closed"] = pos.get("partial_closed", False)
                 # v12.3 PBT: Restore runner trailing state
                 # Without these, a restarted runner loses its breakeven

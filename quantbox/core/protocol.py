@@ -195,7 +195,7 @@ class ScalperProtocol(Protocol):
         """Cancel a server-side algo order by ID. Returns True on success or benign error."""
         ...
 
-    def _lookup_actual_fill(self, symbol: str, expected_qty: str, order_type: str) -> dict[str, Any] | None:
+    def _lookup_actual_fill(self, symbol: str, order: dict[str, Any]) -> dict[str, Any] | None:
         """Look up actual fill price/qty from recent account trades."""
         ...
 
