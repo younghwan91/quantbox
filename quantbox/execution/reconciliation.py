@@ -126,7 +126,7 @@ class ReconciliationMixin:
 
                     exit_price = self._close_unfilled_exit(sym, pos, "server_tp_order_id", filled)
                     if exit_price is None:
-                        continue  # 닫지 못했다 — 포지션은 상태에 남고 브라켓 복구가 SL 을 다시 건다
+                        continue  # 닫거나 확인하지 못했다 — 포지션은 상태에 남고 다음 동기화가 이어받는다
                     fill_price = exit_price
                     logger.info(f"[{sym}] Server TP TRIGGERED intra-bar: fill=${fill_price:.4f} qty={fill_qty:.6f}")
                     # Cancel the counterpart SL
@@ -170,7 +170,7 @@ class ReconciliationMixin:
                     fill_qty = float(filled["executedQty"])
                     exit_price = self._close_unfilled_exit(sym, pos, "server_sl_order_id", filled)
                     if exit_price is None:
-                        continue  # 닫지 못했다 — 포지션은 상태에 남고 브라켓 복구가 SL 을 다시 건다
+                        continue  # 닫거나 확인하지 못했다 — 포지션은 상태에 남고 다음 동기화가 이어받는다
                     fill_price = exit_price
                     logger.info(f"[{sym}] Server SL TRIGGERED intra-bar: fill=${fill_price:.4f} qty={fill_qty:.6f}")
                     # Cancel the counterpart TP (own leg's TP)
@@ -510,7 +510,7 @@ class ReconciliationMixin:
         포지션이 남으므로, 기록하기 전에 거래소를 확인한다 (규칙 #9).
 
         Returns:
-            기록할 청산가. 남은 수량을 닫지 못했으면 None.
+            기록할 청산가. 남은 수량을 닫지 못했거나 확인하지 못했으면 None — 포지션은 상태에 남는다.
         """
         fill_price = float(filled["avgPrice"])
         api_sym = to_api_symbol(sym, pos)
@@ -537,8 +537,8 @@ class ReconciliationMixin:
                     logger.warning(f"[{sym}] Cancel of triggered order {child} failed: {e}")
                 residual = open_qty()
         except Exception as e:
-            logger.error(f"[{sym}] Residual check failed, booking the reported fill: {e}")
-            return fill_price
+            self._defer_unconfirmed_exit(sym, pos, id_key, e)
+            return None
 
         info = self.get_symbol_info(api_sym)
         for _ in range(2):
@@ -555,14 +555,36 @@ class ReconciliationMixin:
             try:
                 residual = open_qty()  # 거절이 "포지션 없음"인지 수량 초과인지 확인한다
             except Exception as e:
-                logger.error(f"[{sym}] Residual re-check failed: {e}")
-                break
+                self._defer_unconfirmed_exit(sym, pos, id_key, e)
+                return None
         pos[id_key] = None
         self._save_state()
         self.discord.send(
             content=f"🚨 **[{sym}] 발동한 SL/TP 가 체결되지 않았고 시장가 청산도 실패** — {residual} 남음. 거래소를 확인해 주세요."
         )
         return None
+
+    def _defer_unconfirmed_exit(self: "ScalperProtocol", sym: str, pos: dict, id_key: str, error: Exception) -> None:
+        """잔량을 확인하지 못한 SL/TP 청산을 다음 동기화로 미루고, 주문마다 한 번만 알린다.
+
+        주문 ID 를 지우지 않으므로 다음 `_sync_server_orders` 가 같은 체결을 다시 보고 마무리한다.
+        """
+        logger.error(f"[{sym}] Residual check failed, keeping the position tracked: {error}")
+        if pos.get("_unconfirmed_exit_id") == pos[id_key]:
+            return
+        pos["_unconfirmed_exit_id"] = pos[id_key]
+        self._save_state()
+        self.discord.send(
+            content=(
+                f"🚨 **[{sym}] 발동한 SL/TP 의 잔량 확인 실패** — 보호 주문 없이 남아 있을 수 있습니다. "
+                f"포지션을 계속 추적하며 다음 동기화에서 다시 확인합니다. 거래소를 확인해 주세요."
+            )
+        )
+
+    def _exit_is_unconfirmed(self: "ScalperProtocol", pos: dict) -> bool:
+        """발동한 SL/TP 의 잔량 확인이 다음 동기화로 미뤄져 있는지 (그 주문 ID 가 아직 상태에 있는지)."""
+        order_id = pos.get("_unconfirmed_exit_id")
+        return bool(order_id) and order_id in (pos.get("server_sl_order_id"), pos.get("server_tp_order_id"))
 
     def _reconcile_positions(self: "ScalperProtocol") -> None:
         """Reconcile internal position state with exchange reality.
@@ -791,6 +813,11 @@ class ReconciliationMixin:
                 if trail_oid:
                     self._cancel_trail_regular(api_sym, str(trail_oid))
                 self._record_server_fill(sym, fill_price, 0, "ghost_reconcile")
+                continue
+
+            # 확인을 미룬 청산은 다음 동기화가 잔량을 닫고 전체를 기록한다. 여기서 수량을 줄이면
+            # 이미 체결된 몫의 손익이 사라지고, 새 SL 이 발동한 주문의 ID 를 덮어 청산이 멈춘다.
+            if self._exit_is_unconfirmed(pos):
                 continue
 
             # Quantity mismatch check

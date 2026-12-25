@@ -290,6 +290,115 @@ class TestServerFillResidual:
         assert scalper._place_order.call_args_list[1].args[:3] == ("TESTUSDT", "SELL", 3.0)
 
 
+class TestUnconfirmedExit:
+    """발동한 SL/TP 의 잔량을 조회하지 못하면 청산으로 기록하지 않고, 다음 동기화가 마무리한다."""
+
+    KEY = "TESTUSDT:LONG"
+
+    @staticmethod
+    def _rows(qty: float) -> list[dict]:
+        return [{"symbol": "TESTUSDT", "positionSide": "LONG", "positionAmt": str(qty), "entryPrice": "100"}]
+
+    def _scalper(self, filled_id: str, answers: list):
+        """잔량 조회가 answers 순서로 답하는 스캘퍼. 숫자는 수량, 예외는 조회 실패다."""
+        scalper = _make_vs_scalper()
+        pos = _track(scalper)
+        self._answer(scalper, answers)
+        scalper.client.futures_account_trades.return_value = []
+        scalper._algo_api = MagicMock()
+        scalper._algo_api.list_open_orders.return_value = []
+        fill = {"status": "FILLED", "avgPrice": "99", "executedQty": "5", "actualOrderId": 77}
+        scalper._check_order_filled = MagicMock(side_effect=lambda _s, oid: fill if oid == filled_id else None)
+        scalper._place_server_stop_loss = MagicMock(return_value="21")
+        scalper._chaser = MagicMock()
+        scalper._chaser.close_at_market.side_effect = lambda _s, _side, qty, *_: (qty, 90.0, "1")
+        scalper._record_server_fill = MagicMock(side_effect=lambda sym, *_: scalper.strategy.close_position(sym))
+        return scalper, pos
+
+    def _answer(self, scalper, answers: list) -> None:
+        scalper.client.futures_position_information.side_effect = [
+            a if isinstance(a, Exception) else self._rows(a) for a in answers
+        ]
+
+    @staticmethod
+    def _alerts(scalper) -> int:
+        return str(scalper.discord.send.call_args_list).count("잔량 확인 실패")
+
+    @pytest.mark.parametrize(("filled_id", "id_key"), [("11", "server_sl_order_id"), ("12", "server_tp_order_id")])
+    @pytest.mark.parametrize("before_failure", [[], [5.0]], ids=["first_query", "second_query"])
+    def test_position_stays_tracked_and_owner_is_alerted_once(self, filled_id, id_key, before_failure):
+        error = requests.exceptions.ReadTimeout("timeout")
+        scalper, pos = self._scalper(filled_id, [*before_failure, error, error])
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_not_called()
+        scalper._chaser.close_at_market.assert_not_called()
+        assert scalper.strategy._positions[self.KEY] is pos
+        assert pos[id_key] == filled_id  # 다음 동기화가 같은 주문을 다시 확인한다
+        assert self._alerts(scalper) == 1
+
+        scalper._sync_server_orders()  # 60초마다 같은 알림을 보내지 않는다
+        assert self.KEY in scalper.strategy._positions
+        assert self._alerts(scalper) == 1
+
+    @pytest.mark.parametrize("before_failure", [[], [5.0]], ids=["first_query", "second_query"])
+    def test_next_sync_closes_the_residual_and_books_once(self, before_failure):
+        scalper, _ = self._scalper("11", [*before_failure, TimeoutError()])
+        scalper._sync_server_orders()
+        self._answer(scalper, [2.0, 2.0])
+        scalper._sync_server_orders()
+        assert [c.args[2] for c in scalper._chaser.close_at_market.call_args_list] == [2.0]
+        scalper._record_server_fill.assert_called_once()
+        assert scalper._record_server_fill.call_args.args[1] == pytest.approx((99.0 * 3 + 90.0 * 2) / 5)
+        assert self.KEY not in scalper.strategy._positions
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_called_once()
+
+    def test_next_sync_books_the_reported_fill_when_nothing_is_left(self):
+        scalper, _ = self._scalper("11", [TimeoutError()])
+        scalper._sync_server_orders()
+        self._answer(scalper, [0.0])
+        scalper._sync_server_orders()
+        scalper._chaser.close_at_market.assert_not_called()
+        scalper._record_server_fill.assert_called_once()
+        assert scalper._record_server_fill.call_args.args[1] == 99.0
+
+    @pytest.mark.parametrize("reconcile", ["_reconcile_positions", "_post_restart_reconcile"])
+    def test_reconcile_leaves_the_partial_exit_to_the_next_sync(self, reconcile):
+        """여기서 수량을 줄이고 SL 을 새로 걸면 이미 체결된 3개가 기록되지 않고 청산도 멈춘다."""
+        scalper, pos = self._scalper("11", [TimeoutError()])
+        scalper._sync_server_orders()
+        self._answer(scalper, [2.0])
+        getattr(scalper, reconcile)()
+        assert pos["notional"] == 500.0
+        assert pos["server_sl_order_id"] == "11"
+        scalper._place_server_stop_loss.assert_not_called()
+
+        self._answer(scalper, [2.0, 2.0])
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_called_once()
+        assert scalper._record_server_fill.call_args.args[1] == pytest.approx((99.0 * 3 + 90.0 * 2) / 5)
+
+    def test_reconcile_books_the_close_when_the_exchange_confirms_zero(self):
+        scalper, _ = self._scalper("11", [TimeoutError()])
+        scalper._sync_server_orders()
+        self._answer(scalper, [0.0])
+        scalper._reconcile_positions()
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_called_once()
+        assert self.KEY not in scalper.strategy._positions
+
+    def test_failed_recheck_after_a_rejected_close_is_also_unconfirmed(self):
+        scalper, pos = self._scalper("11", [5.0, 5.0, TimeoutError()])
+        scalper._chaser.close_at_market.side_effect = ["NO_POSITION"]
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_not_called()
+        assert pos["server_sl_order_id"] == "11"
+        assert self._alerts(scalper) == 1
+        self._answer(scalper, [0.0])
+        scalper._sync_server_orders()
+        scalper._record_server_fill.assert_called_once()
+
+
 class TestBracketConsistency:
     def test_would_trigger_is_never_stored_as_order_id(self):
         scalper = _make_vs_scalper()

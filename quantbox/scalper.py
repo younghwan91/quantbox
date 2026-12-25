@@ -1447,6 +1447,9 @@ class RubberBandScalper(
                         logger.warning(f"[{pos_key}] Not found on exchange — marked reconcile_pending (startup grace)")
                     continue
 
+                if self._exit_is_unconfirmed(pos):
+                    continue  # 다음 동기화가 잔량을 닫고 전체를 기록한다 (_reconcile_positions 와 같은 이유)
+
                 # Qty mismatch check
                 exchange_qty = abs(exchange_map[lookup_key])
                 internal_qty = pos["notional"] / pos["entry_price"]
