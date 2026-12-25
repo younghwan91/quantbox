@@ -39,7 +39,6 @@ import argparse
 import concurrent.futures
 import logging
 import logging.handlers
-import math
 import re
 import time
 from datetime import datetime, timezone
@@ -67,7 +66,7 @@ from quantbox.notifications.discord import DiscordNotifier
 from quantbox.strategy.vol_straddle import VolStraddleConfig, VolStraddleStrategy
 from quantbox.core.bot_utils import GIT_COMMIT, setup_logging
 from quantbox.core.strategy_names import DONCHIAN, MA_CLUSTER, VR_DIRECTIONAL, normalize_strategy_type
-from quantbox.core.types import calc_upnl_pct, to_api_symbol
+from quantbox.core.types import calc_upnl_pct, floor_to_step, to_api_symbol
 from quantbox.core.commands import CommandsMixin
 from quantbox.execution.algo_api import AlgoApiClient
 from quantbox.core.loop_mixin import LoopMixin
@@ -227,6 +226,8 @@ class RubberBandScalper(
         self._universe_alerted: bool = False
         # 취소에 실패한 알고 주문: algoId → [symbol, label]. 다음 동기화 때 다시 취소한다.
         self._pending_cancels: dict[str, list[str]] = {}
+        # 체결 여부를 확정하지 못한 주문: {symbol, side, order_id | client_id}. 확정될 때까지 그 심볼은 진입 금지.
+        self._unresolved_orders: list[dict[str, str]] = []
 
         # Symbol info cache (avoid repeated exchange_info calls)
         self._symbol_info_cache: dict[str, dict] = {}
@@ -578,6 +579,7 @@ class RubberBandScalper(
             except Exception as e:
                 logger.debug(f"[{symbol}] InFlight record_pending failed: {e}")
 
+            self._chaser.unresolved_ref = None
             result: ChaseResult = self._chaser.chase_limit_order(
                 symbol=symbol,
                 side=side,
@@ -603,11 +605,29 @@ class RubberBandScalper(
             except Exception as e:
                 logger.debug(f"[{symbol}] InFlight confirm failed: {e}")
 
+            if isinstance(self._chaser.unresolved_ref, dict):
+                self._track_unresolved_order(symbol, side, self._chaser.unresolved_ref)
+
             if result.status == ChaseFillStatus.NO_POSITION:
                 logger.warning(f"[{symbol}] NO POSITION on exchange — reduceOnly rejected. Position already closed.")
                 return {"status": "NO_POSITION"}
 
-            if result.status in (ChaseFillStatus.FILLED, ChaseFillStatus.FALLBACK_MARKET):
+            # 진입이 일부만 체결된 채 실패해도 거래소에는 그만큼 포지션이 있다. None 을 돌려주면
+            # SL 도 상태 기록도 없는 포지션이 남으므로 체결분만큼의 진입으로 처리한다.
+            # 청산(leverage 기본값 1)은 기존대로 실패 처리한다 — 포지션이 상태에 남고 재시도된다.
+            partial_entry = (
+                result.status == ChaseFillStatus.FAILED
+                and result.filled_quantity > 0
+                and not reduce_only
+                and leverage > 1
+            )
+            if partial_entry:
+                logger.warning(
+                    f"[{symbol}] Entry stopped after partial fill: {result.filled_quantity:.6f}/{quantity:.6f} — "
+                    f"keeping filled quantity"
+                )
+
+            if partial_entry or result.status in (ChaseFillStatus.FILLED, ChaseFillStatus.FALLBACK_MARKET):
                 if result.avg_price <= 0:
                     logger.error(f"[{symbol}] FILLED but avg_price=0 → treating as FAILED")
                     return None
@@ -651,13 +671,43 @@ class RubberBandScalper(
             logger.error(f"[{symbol}] Order error: {e}")
             return None
 
+    def _track_unresolved_order(self, symbol: str, side: str, ref: dict[str, str]) -> None:
+        """상태를 모르는 주문을 저장하고 알린다. 거래소에 살아 있다가 나중에 체결될 수 있다."""
+        self._unresolved_orders.append({"symbol": symbol, "side": side, **ref})
+        self._save_state()
+        self.discord.send(
+            content=(
+                f"🚨 **[{symbol}] 주문 상태 확인 불가** — {side} {ref}\n"
+                "매 동기화마다 취소를 다시 시도하며, 그동안 이 심볼의 신규 진입을 막습니다. 거래소를 확인해 주세요."
+            )
+        )
+
+    def _settle_unresolved_orders(self) -> None:
+        """상태를 모르던 주문을 다시 취소·조회해 확정한다."""
+        for item in list(self._unresolved_orders):
+            symbol = item["symbol"]
+            settled = self._chaser._settle_order(
+                symbol, 0.0, order_id=item.get("order_id"), client_id=item.get("client_id"), max_retries=1
+            )
+            if settled is None:
+                continue
+            self._unresolved_orders.remove(item)
+            self._save_state()
+            logger.warning(f"[{symbol}] Unresolved order settled: {item} filled={settled[0]}")
+            if settled[0] > 0:
+                self.discord.send(
+                    content=(
+                        f"⚠️ **[{symbol}] 확인되지 않던 주문이 {settled[0]}개 체결돼 있었습니다** ({item['side']}). "
+                        "추적되지 않는 포지션이면 `!adopt` 또는 `!close-orphan` 으로 처리해 주세요."
+                    )
+                )
+
     def _round_qty(self, qty: float, symbol: str) -> float:
         """Round quantity to exchange step_size."""
         info = self.get_symbol_info(symbol)
         step = info.get("step_size", 0.001)
         prec = info.get("quantity_precision", 3)
-        rounded = math.floor(qty / step) * step
-        return round(rounded, prec)
+        return floor_to_step(qty, step, prec)
 
     # ==================== Main Cycle ====================
 
@@ -914,7 +964,7 @@ class RubberBandScalper(
                         entry_price = pos.get("entry_price", current_price)
                         pos_side = pos.get("position_side")
                         notional = pos.get("notional", 0.0)
-                        qty = notional / entry_price if entry_price > 0 else 0.0
+                        qty = self._round_qty(notional / entry_price, api_sym) if entry_price > 0 else 0.0
                         if qty > 0 and self.vs_config.is_trail_enabled(strategy_type):
                             cr, _, cs = self._get_trail_params(strategy_type, signal, entry_price)
                             trail_id = self._place_trail_regular(
@@ -925,7 +975,7 @@ class RubberBandScalper(
                                 activation_price=current_price,
                                 position_side=pos_side,
                             )
-                            if trail_id:
+                            if trail_id and trail_id != "WOULD_TRIGGER":
                                 pos["server_trail_order_id"] = trail_id
                                 logger.info(
                                     f"[{pos_key}] Fallback server trail PLACED: "
@@ -1397,6 +1447,9 @@ class RubberBandScalper(
                         logger.warning(f"[{pos_key}] Not found on exchange — marked reconcile_pending (startup grace)")
                     continue
 
+                if self._exit_is_unconfirmed(pos):
+                    continue  # 다음 동기화가 잔량을 닫고 전체를 기록한다 (_reconcile_positions 와 같은 이유)
+
                 # Qty mismatch check
                 exchange_qty = abs(exchange_map[lookup_key])
                 internal_qty = pos["notional"] / pos["entry_price"]
@@ -1407,6 +1460,7 @@ class RubberBandScalper(
                         f"exchange={exchange_qty:.6f} diff={qty_diff_pct:.1f}%. Correcting."
                     )
                     pos["notional"] = exchange_qty * pos["entry_price"]
+                    self._resize_brackets(pos_key, pos, exchange_qty)
                     self.discord.send(
                         content=(
                             f"⚠️ **[{pos_key}] 수량 불일치 보정**: 내부={internal_qty:.6f} → 거래소={exchange_qty:.6f}"
@@ -1523,6 +1577,7 @@ class RubberBandScalper(
             "last_restart_at": self._last_restart_at,
             "last_full_reconcile_at": self._last_full_reconcile_at,
             "pending_cancels": self._pending_cancels,
+            "unresolved_orders": self._unresolved_orders,
         }
         # v14.0: Persist MA cluster cooldown for crash recovery.
         # Without this, a restart during an active cluster episode would
@@ -1744,6 +1799,7 @@ class RubberBandScalper(
             self._daily_loss_date = state.get("daily_loss_date", "")
 
         self._pending_cancels = dict(state.get("pending_cancels", {}))
+        self._unresolved_orders = list(state.get("unresolved_orders", []))
 
         # Restore restart tracking
         self._restart_count = state.get("restart_count", 0)
