@@ -392,6 +392,55 @@ class BracketMixin:
         """
         return self._cancel_server_order(symbol, order_id, "take-profit")
 
+    def _resize_brackets(self: "ScalperProtocol", symbol: str, pos: dict, quantity: float) -> None:
+        """포지션 수량이 보정된 뒤 브라켓 수량을 맞춘다.
+
+        새 SL 을 먼저 걸고 옛 SL 을 취소해 보호 공백을 만들지 않는다. 새 SL 을 걸지 못하면
+        옛 SL 을 그대로 둔다. TP 는 취소하고 ID 를 비워 다음 동기화의 브라켓 복구가
+        보정된 수량으로 다시 걸게 한다.
+
+        트레일은 그대로 둔다. 다시 걸면 지금까지의 고점을 잃고, 비어 있는 동안에는 클라이언트
+        트레일이 즉시 청산할 수 있다. 수량이 모자라면 체결 뒤 잔량 확인이 나머지를 닫는다.
+
+        Args:
+            symbol: Position key (may be compound).
+            pos: 보정된 포지션.
+            quantity: 거래소의 실제 수량.
+        """
+        if self.paper_mode:
+            return
+        api_sym = to_api_symbol(symbol, pos)
+        old_sl = pos.get("server_sl_order_id")
+        if old_sl:
+            if pos.get("partial_closed") and self.config.breakeven_after_partial:
+                stop_mult = 0.0001  # BE stop for runner
+            else:
+                stop_mult = pos.get("entry_stop_mult", self.config.stop_mult)
+            new_sl = self._place_server_stop_loss(
+                symbol=api_sym,
+                signal=pos["signal"],
+                quantity=quantity,
+                entry_price=pos["entry_price"],
+                move_size=pos.get("move_size", 0.03),
+                stop_mult=stop_mult,
+                position_side=pos.get("position_side"),
+            )
+            if not new_sl or new_sl == "WOULD_TRIGGER":
+                logger.error(f"[{symbol}] Bracket resize FAILED — keeping old SL algoId={old_sl}")
+                return
+            pos["server_sl_order_id"] = new_sl
+            pos["_server_sl_pct"] = 0.0
+            self._cancel_server_stop_loss(api_sym, old_sl)
+
+        tp_oid = pos.get("server_tp_order_id")
+        if tp_oid and self._cancel_server_take_profit(api_sym, tp_oid):
+            pos["server_tp_order_id"] = None
+        self._save_state()
+        # 끌어올려 둔 SL 이 있었다면 원래 손절선으로 되돌아가지 않게 다시 올린다
+        if pos.pop("_trail_sl_ratcheted", None) is not None:
+            self._ratchet_trail_sl(symbol, pos)
+        logger.info(f"[{symbol}] Brackets resized to qty={quantity:.6f}")
+
     # ── Server-Side Trailing Stop (TRAILING_STOP_MARKET) ──────────────────
     # r90 migration: replaces dead client-side trail + ratchet with Binance's
     # native tick-by-tick trailing stop. Uses Algo Order API with
@@ -690,6 +739,7 @@ class BracketMixin:
                     "executedQty": str(fill_qty),
                     "status": "FILLED",
                     "algoId": order_id,
+                    "actualOrderId": resp.get("actualOrderId"),
                 }
 
             # v12.3.1: Detect externally cancelled/expired orders.

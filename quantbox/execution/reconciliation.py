@@ -61,6 +61,8 @@ class ReconciliationMixin:
         if self.paper_mode:
             return
 
+        self._settle_unresolved_orders()
+
         # Batch optimization: fetch ALL open algo orders in one API call.
         # Orders present in this set are still active (NEW/WORKING) — no need
         # to call get_order() individually. Only absent orders (potentially
@@ -122,6 +124,10 @@ class ReconciliationMixin:
                         )
                         continue
 
+                    exit_price = self._close_unfilled_exit(sym, pos, "server_tp_order_id", filled)
+                    if exit_price is None:
+                        continue  # 닫거나 확인하지 못했다 — 포지션은 상태에 남고 다음 동기화가 이어받는다
+                    fill_price = exit_price
                     logger.info(f"[{sym}] Server TP TRIGGERED intra-bar: fill=${fill_price:.4f} qty={fill_qty:.6f}")
                     # Cancel the counterpart SL
                     if sl_oid:
@@ -162,6 +168,10 @@ class ReconciliationMixin:
                 if filled and filled.get("status") == "FILLED":
                     fill_price = float(filled["avgPrice"])
                     fill_qty = float(filled["executedQty"])
+                    exit_price = self._close_unfilled_exit(sym, pos, "server_sl_order_id", filled)
+                    if exit_price is None:
+                        continue  # 닫거나 확인하지 못했다 — 포지션은 상태에 남고 다음 동기화가 이어받는다
+                    fill_price = exit_price
                     logger.info(f"[{sym}] Server SL TRIGGERED intra-bar: fill=${fill_price:.4f} qty={fill_qty:.6f}")
                     # Cancel the counterpart TP (own leg's TP)
                     if tp_oid:
@@ -431,7 +441,7 @@ class ReconciliationMixin:
                         target_retrace=repair_tp,
                         position_side=pos.get("position_side"),
                     )
-                    if new_tp:
+                    if new_tp and new_tp != "WOULD_TRIGGER":
                         pos["server_tp_order_id"] = new_tp
                         if self.config.partial_exit_enabled:
                             pos["server_tp_is_partial"] = True
@@ -480,7 +490,7 @@ class ReconciliationMixin:
                             activation_price=ap,
                             position_side=pos.get("position_side"),
                         )
-                        if new_trail:
+                        if new_trail and new_trail != "WOULD_TRIGGER":
                             pos["server_trail_order_id"] = new_trail
                             logger.info(
                                 f"[{sym}] BRACKET REPAIR: Trail placed orderId={new_trail} "
@@ -492,6 +502,89 @@ class ReconciliationMixin:
 
         # SL 복구가 끝난 뒤에 한다. 취소하지 못한 옛 SL 이 마지막 보호 수단일 수 있다.
         self._retry_pending_cancels(open_algo_ids if listed else None)
+
+    def _close_unfilled_exit(self: "ScalperProtocol", sym: str, pos: dict, id_key: str, filled: dict) -> float | None:
+        """SL/TP 가 발동했는데 남아 있는 수량을 시장가로 닫고, 전체의 평균 청산가를 돌려준다.
+
+        TP/SL 은 LIMIT 으로 체결되고 TRIGGERED 도 체결로 본다 (규칙 #4). 가격이 limit 을 건너뛰면
+        포지션이 남으므로, 기록하기 전에 거래소를 확인한다 (규칙 #9).
+
+        Returns:
+            기록할 청산가. 남은 수량을 닫지 못했거나 확인하지 못했으면 None — 포지션은 상태에 남는다.
+        """
+        fill_price = float(filled["avgPrice"])
+        api_sym = to_api_symbol(sym, pos)
+        side = "BUY" if pos.get("signal") == -1 else "SELL"
+        pos_side = pos.get("position_side")
+
+        def open_qty() -> float:
+            rows = self.client.futures_position_information(symbol=api_sym)
+            return sum(
+                abs(float(r.get("positionAmt", 0))) for r in rows if not pos_side or r.get("positionSide") == pos_side
+            )
+
+        try:
+            residual = open_qty()
+            if residual <= 0:
+                return fill_price
+            logger.critical(f"[{sym}] {id_key} triggered but {residual} still open — closing at market")
+            child = str(filled.get("actualOrderId") or "")
+            if child:
+                # 남은 LIMIT 이 계속 체결되면 시장가 수량이 남은 포지션보다 커져 거절된다
+                try:
+                    self.client.futures_cancel_order(symbol=api_sym, orderId=int(child))
+                except Exception as e:
+                    logger.warning(f"[{sym}] Cancel of triggered order {child} failed: {e}")
+                residual = open_qty()
+        except Exception as e:
+            self._defer_unconfirmed_exit(sym, pos, id_key, e)
+            return None
+
+        info = self.get_symbol_info(api_sym)
+        for _ in range(2):
+            if residual <= 0:
+                return fill_price
+            result = self._chaser.close_at_market(
+                api_sym, side, residual, info.get("step_size", 0.001), info.get("quantity_precision", 3), pos_side
+            )
+            if isinstance(result, tuple):
+                total = max(pos["notional"] / pos["entry_price"], residual)
+                return (fill_price * (total - residual) + result[1] * residual) / total
+            if result != "NO_POSITION":
+                break
+            try:
+                residual = open_qty()  # 거절이 "포지션 없음"인지 수량 초과인지 확인한다
+            except Exception as e:
+                self._defer_unconfirmed_exit(sym, pos, id_key, e)
+                return None
+        pos[id_key] = None
+        self._save_state()
+        self.discord.send(
+            content=f"🚨 **[{sym}] 발동한 SL/TP 가 체결되지 않았고 시장가 청산도 실패** — {residual} 남음. 거래소를 확인해 주세요."
+        )
+        return None
+
+    def _defer_unconfirmed_exit(self: "ScalperProtocol", sym: str, pos: dict, id_key: str, error: Exception) -> None:
+        """잔량을 확인하지 못한 SL/TP 청산을 다음 동기화로 미루고, 주문마다 한 번만 알린다.
+
+        주문 ID 를 지우지 않으므로 다음 `_sync_server_orders` 가 같은 체결을 다시 보고 마무리한다.
+        """
+        logger.error(f"[{sym}] Residual check failed, keeping the position tracked: {error}")
+        if pos.get("_unconfirmed_exit_id") == pos[id_key]:
+            return
+        pos["_unconfirmed_exit_id"] = pos[id_key]
+        self._save_state()
+        self.discord.send(
+            content=(
+                f"🚨 **[{sym}] 발동한 SL/TP 의 잔량 확인 실패** — 보호 주문 없이 남아 있을 수 있습니다. "
+                f"포지션을 계속 추적하며 다음 동기화에서 다시 확인합니다. 거래소를 확인해 주세요."
+            )
+        )
+
+    def _exit_is_unconfirmed(self: "ScalperProtocol", pos: dict) -> bool:
+        """발동한 SL/TP 의 잔량 확인이 다음 동기화로 미뤄져 있는지 (그 주문 ID 가 아직 상태에 있는지)."""
+        order_id = pos.get("_unconfirmed_exit_id")
+        return bool(order_id) and order_id in (pos.get("server_sl_order_id"), pos.get("server_tp_order_id"))
 
     def _reconcile_positions(self: "ScalperProtocol") -> None:
         """Reconcile internal position state with exchange reality.
@@ -716,7 +809,15 @@ class ReconciliationMixin:
                     self._cancel_server_stop_loss(api_sym, sl_oid)
                 if tp_oid:
                     self._cancel_server_take_profit(api_sym, tp_oid)
+                trail_oid = pos.get("server_trail_order_id")
+                if trail_oid:
+                    self._cancel_trail_regular(api_sym, str(trail_oid))
                 self._record_server_fill(sym, fill_price, 0, "ghost_reconcile")
+                continue
+
+            # 확인을 미룬 청산은 다음 동기화가 잔량을 닫고 전체를 기록한다. 여기서 수량을 줄이면
+            # 이미 체결된 몫의 손익이 사라지고, 새 SL 이 발동한 주문의 ID 를 덮어 청산이 멈춘다.
+            if self._exit_is_unconfirmed(pos):
                 continue
 
             # Quantity mismatch check
@@ -731,6 +832,7 @@ class ReconciliationMixin:
                 )
                 # Update internal notional to match exchange reality
                 pos["notional"] = exchange_qty * pos["entry_price"]
+                self._resize_brackets(sym, pos, exchange_qty)
 
         # ── Phase 2: Reverse ghost — exchange has position not in state ──
         # Build set of all keys already tracked internally.

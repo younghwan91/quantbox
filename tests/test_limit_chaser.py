@@ -166,6 +166,7 @@ class TestChaseRetry:
             "status": "NEW",
         }
 
+        mock_client.futures_cancel_order.return_value = {"status": "CANCELED", "executedQty": "0", "cumQuote": "0"}
         # 1차: 미체결(NEW) → 2차: 체결(FILLED)
         mock_client.futures_get_order.side_effect = [
             {  # 1차 조회: 미체결
@@ -302,6 +303,11 @@ class TestPartialFill:
             {"orderId": 500, "status": "NEW"},
             {"orderId": 501, "status": "NEW"},
         ]
+        mock_client.futures_cancel_order.return_value = {
+            "status": "CANCELED",
+            "executedQty": "0.0005",
+            "cumQuote": "25",
+        }
         mock_client.futures_get_order.side_effect = [
             {  # 1차: 부분 체결
                 "status": "PARTIALLY_FILLED",
@@ -493,8 +499,9 @@ class TestErrorHandling:
         assert result.status == ChaseFillStatus.FAILED
         assert result.filled_quantity == 0.0
 
-    def test_order_status_failure_cancels_and_fails(self, chaser: LimitOrderChaser, mock_client: MagicMock):
-        """주문 상태 조회 실패 시 취소 시도 후 fallback."""
+    def test_order_status_failure_uses_cancel_response(self, chaser: LimitOrderChaser, mock_client: MagicMock):
+        """상태 조회가 실패해도 취소 응답으로 미체결이 확정되면 fallback 한다."""
+        mock_client.futures_cancel_order.return_value = {"status": "CANCELED", "executedQty": "0", "cumQuote": "0"}
         mock_client.futures_create_order.side_effect = [
             {"orderId": 800, "status": "NEW"},
             # market fallback
