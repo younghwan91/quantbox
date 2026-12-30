@@ -59,8 +59,8 @@ flowchart LR
 - **Leverage Verification**: Aborts order placement if leverage configuration fails.
 - **Limit Chaser & Market Fallback Verification**: Reduces slippage via limit chasing and re-queries ACK responses to prevent phantom fills.
 - **State Persistence**: Saves position state to JSON and reconciles against the exchange on crash recovery.
-- **Max Drawdown Breaker · Daily Loss Limit**: Halts new entries and liquidates positions if drawdown from session peak or daily loss limit is breached.
-- **Consecutive Error Guard · Close Failure Retention**: Liquidates all positions on consecutive errors; retains slot tracking on close failures for retry.
+- **Max Drawdown Breaker · Daily Loss Limit**: The daily loss limit blocks new entries until midnight UTC. The drawdown breaker blocks new entries and closes losing positions, then resumes when drawdown falls below the limit.
+- **Consecutive Error Guard · Close Failure Retention**: Consecutive errors start safe mode, which blocks new entries and keeps managing open positions; slot tracking is retained on close failures for retry.
 - **Rate Limiter + Circuit Breaker · In-Flight Order Tracker**: Tracks API rate limits and pending orders.
 - **ExposureGuard · ReconJournal · Config Validators**: Session exposure caps, SQLite audit log, and cross-field config validation (`SL < TP`, `leverage >= 1`).
 - **Discord Bot**: Remote monitoring and commands (position inspection, forced close, etc.).

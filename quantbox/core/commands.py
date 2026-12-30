@@ -200,7 +200,6 @@ class CommandsMixin:
 
     def _cmd_stop(self: "ScalperProtocol") -> str:
         """!stop — Close all positions and shut down."""
-        self._stop_requested = True
         # Close all positions first
         positions = list(self.strategy.active_positions.keys())
         closed = 0
@@ -212,6 +211,20 @@ class CommandsMixin:
             price = float(price_arr[-1]) if price_arr is not None else 0.0
             if self._close_position(sym, "bot_stop", price):
                 closed += 1
+        remaining = list(self.strategy.active_positions)
+        if remaining:
+            # 청산이 실패한 포지션은 SL 도 없을 수 있다. 여기서 종료하면 지켜볼 프로세스가 없다.
+            self._paused = True
+            self._save_state()
+            names = ", ".join(remaining)
+            logger.error(f"Bot command: STOP refused — still open: {names}")
+            msg = (
+                f"🚨 종료하지 않았습니다. {closed}개 청산, 남은 포지션: {names}\n"
+                "신규 진입은 중지했고 기존 포지션은 계속 관리합니다. `!stop`을 다시 보내거나 거래소에서 직접 청산하세요."
+            )
+            self.discord.send(content=msg)  # 명령 응답은 30초가 지나면 버려진다
+            return msg
+        self._stop_requested = True
         self._save_state()
         logger.info(f"Bot command: STOP (closed {closed} positions)")
         return f"🛑 Stopping... Closed {closed} positions. Scalper will exit after this cycle."
@@ -321,15 +334,29 @@ class CommandsMixin:
             return f"⚠️ [{position_key}] 이미 내부 상태에 존재 — adopt 불필요"
 
         # Adopt: open position in strategy state with exchange data
+        if self.vs_config:
+            adopt_params = {
+                # SL/TP 거리 = move_size × sl/tp. VolStraddle 의 sl/tp 는 이미 가격 비율이다.
+                "move_size": 1.0,
+                # 트레일 파라미터가 있는 정식 이름이어야 한다. 모르는 이름이면 get_trail_params()
+                # 가 매 동기화마다 예외를 내 전체 포지션 관리가 멈춘다.
+                "strategy_type": VR_DIRECTIONAL,
+                # 생략하면 같은 심볼의 직전 스캔 메타(다른 전략의 SL/TP)를 물려받는다.
+                "sl": self.vs_config.d_sl,
+                "tp": self.vs_config.d_tp,
+                "tf": "15m",
+                "max_hold": self.vs_config.get_max_hold("15m"),
+            }
+        else:
+            adopt_params = {"move_size": 0.03, "strategy_type": "adopted"}
         self.strategy.open_position(
             symbol=api_sym,
             signal=signal,
             entry_price=entry_px,
             notional=notional,
             leverage=int(float(target_pos.get("leverage", 1))),
-            move_size=0.03,
             position_side=ep_side if ep_side in ("LONG", "SHORT") else None,
-            strategy_type="adopted",
+            **adopt_params,
         )
 
         self._save_state()

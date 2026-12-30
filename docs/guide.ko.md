@@ -59,8 +59,8 @@ flowchart LR
 - **레버리지 검증**: 레버리지 설정에 실패하면 주문을 중단합니다.
 - **Limit Chaser & Market Fallback 검증**: 지정가 추격 주문으로 슬리피지를 줄이고, ACK 응답 감지 시 재조회해 유령 체결을 막습니다.
 - **상태 영속화**: 포지션 상태를 JSON으로 저장해 크래시 뒤 거래소와 대조해 복구합니다.
-- **Max Drawdown Breaker · Daily Loss Limit**: 세션 고점 대비 낙폭과 일일 손실 한도를 넘으면 청산·신규 진입을 멈춥니다.
-- **Consecutive Error Guard · Close Failure Retention**: 연속 에러 시 전체 청산, 청산 실패 시 슬롯을 유지해 재시도합니다.
+- **Max Drawdown Breaker · Daily Loss Limit**: 일일 손실 한도를 넘으면 UTC 자정까지 신규 진입을 막습니다. 세션 고점 대비 낙폭 한도를 넘으면 신규 진입을 막고 손실 포지션을 청산하며, 낙폭이 회복되면 재개합니다.
+- **Consecutive Error Guard · Close Failure Retention**: 연속 에러 시 safe mode로 신규 진입만 막고 기존 포지션은 계속 관리합니다. 청산에 실패하면 슬롯을 유지해 재시도합니다.
 - **Rate Limiter + Circuit Breaker · In-Flight Order Tracker**: API 호출 제한과 미체결 주문을 추적합니다.
 - **ExposureGuard · ReconJournal · Config Validators**: 세션 노출도 상한, SQLite 감사 로그, 설정 교차 검증(SL<TP, 레버리지≥1).
 - **Discord Bot**: 원격 모니터링과 명령(포지션 조회, 강제 청산 등).

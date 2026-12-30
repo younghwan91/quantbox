@@ -6,6 +6,7 @@ Extracted from scalper.py to reduce file size and isolate concerns.
 
 import logging
 import logging.handlers
+import re
 import subprocess
 import sys
 import time
@@ -69,7 +70,8 @@ def cleanup_old_logs(log_dir: Path, max_age_days: int = 30) -> int:
 
     try:
         for f in log_dir.iterdir():
-            if not f.is_file() or f.suffix != ".log":
+            # 크기로 회전된 파일은 이름이 scalper_….log.1 이다
+            if not f.is_file() or not re.search(r"\.log(\.\d+)?$", f.name):
                 continue
             try:
                 mtime = f.stat().st_mtime

@@ -115,3 +115,14 @@ def test_contiguity_report_flags_internal_gaps() -> None:
     rep = MarketData._contiguity_report({"GOOD": good, "HOLED": holed})
     assert "GOOD" not in rep
     assert rep["HOLED"] == 1
+
+
+def test_load_warns_about_internal_gaps(tmp_path, caplog) -> None:
+    """결측 검사가 실제 로드 경로에서 돈다 — 예전에는 테스트만 호출했다."""
+    holed = {k: np.delete(v, 50) for k, v in _series(0, 900).items()}
+    np.savez(tmp_path / "HOLED.npz", **holed)
+    np.savez(tmp_path / "GOOD.npz", **_series(0, 900))
+    with caplog.at_level("WARNING"):
+        MarketData.load(cache_dir=tmp_path, pattern="*.npz", include_market_ref=False)
+    assert "HOLED" in caplog.text
+    assert "GOOD" not in caplog.text

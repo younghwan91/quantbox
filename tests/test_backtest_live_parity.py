@@ -439,6 +439,7 @@ def test_download_klines_drops_incomplete_bar():
     mock_client.futures_klines.return_value = fake_klines
     scalper.client = mock_client
     scalper.paper_mode = True
+    scalper._rate_limiter = None
 
     # Test basic (close only)
     close = scalper.download_klines("BTCUSDT", 200)

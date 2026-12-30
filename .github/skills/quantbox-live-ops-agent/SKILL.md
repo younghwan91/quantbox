@@ -69,7 +69,7 @@ done
 
 ```bash
 # Identify the active log file (most recently modified)
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 echo "Active log: $LIVE_LOG"
 echo "Age: $(( ($(date +%s) - $(stat -c %Y "$LIVE_LOG")) ))s since last write"
@@ -362,6 +362,8 @@ for pos in local_positions.values():
         state_algo_ids.add(str(pos["server_sl_order_id"]))
     if pos.get("server_tp_order_id"):
         state_algo_ids.add(str(pos["server_tp_order_id"]))
+    if pos.get("server_trail_order_id"):
+        state_algo_ids.add(str(pos["server_trail_order_id"]))
 
 for oid, o in algo_by_id.items():
     if oid not in state_algo_ids:
@@ -403,7 +405,7 @@ else:
                SUM(CASE WHEN pnl_usd > 0 THEN pnl_usd ELSE 0 END) as gross_win,
                ABS(SUM(CASE WHEN pnl_usd < 0 THEN pnl_usd ELSE 0 END)) as gross_loss
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
     """).fetchone()
 
     n = r["n"] or 0
@@ -414,7 +416,7 @@ else:
 
     print(f"\n=== OVERALL JOURNAL PERFORMANCE ===")
     print(f"Trades: {n}  |  WR: {wins/n*100:.1f}%  |  PF: {pf:.2f}  |  Net: ${r['total_pnl']:+.2f}")
-    print(f"Avg PnL: {r['avg_pnl_pct']*100:.2f}%  |  Avg Hold: {r['avg_bars']} bars")
+    print(f"Avg PnL: {r['avg_pnl_pct']:.2f}%  |  Avg Hold: {r['avg_bars']} bars")
 ```
 
 ### 4.2 Per-Strategy Breakdown
@@ -430,7 +432,7 @@ else:
                SUM(CASE WHEN pnl_usd > 0 THEN pnl_usd ELSE 0 END) as gp,
                ABS(SUM(CASE WHEN pnl_usd < 0 THEN pnl_usd ELSE 0 END)) as gl
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
         GROUP BY strategy_type
     """).fetchall()
 
@@ -454,7 +456,7 @@ else:
                ROUND(AVG(pnl_pct), 4) as avg_pnl_pct,
                ROUND(AVG(bars_held), 1) as avg_bars
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
         GROUP BY exit_reason, strategy_type
         ORDER BY total_pnl ASC
     """).fetchall()
@@ -464,7 +466,7 @@ else:
         n = r["n"]
         wr = r["wins"] / n * 100 if n else 0
         print(f"  {r['exit_reason']:20s} [{r['strategy_type']:10s}]  N={n:3d}  WR={wr:5.1f}%  "
-              f"Net=${r['total_pnl']:+8.2f}  AvgPnL={r['avg_pnl_pct']*100:+.2f}%  Bars={r['avg_bars']}")
+              f"Net=${r['total_pnl']:+8.2f}  AvgPnL={r['avg_pnl_pct']:+.2f}%  Bars={r['avg_bars']}")
 ```
 
 **Causality interpretation guide:**
@@ -486,7 +488,7 @@ else:
         SELECT id, symbol, strategy_type, direction, pnl_usd, exit_reason,
                exit_time, bars_held
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
         ORDER BY exit_time DESC
         LIMIT 50
     """).fetchall()
@@ -517,7 +519,7 @@ else:
         SELECT symbol, COUNT(*) as n, ROUND(SUM(pnl_usd), 2) as total_pnl,
                ROUND(100.0 * SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END) / COUNT(*), 1) as wr
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
               AND exit_time >= datetime('now', '-7 days')
         GROUP BY symbol
         ORDER BY total_pnl ASC
@@ -539,7 +541,7 @@ else:
                ROUND(SUM(pnl_usd), 2) as total_pnl,
                ROUND(AVG(pnl_pct), 4) as avg_pnl
         FROM trades
-        WHERE ABS(pnl_pct) < 10 AND symbol NOT LIKE '%:%'
+        WHERE ABS(pnl_pct) < 50 AND symbol NOT LIKE '%:%'
         GROUP BY hour ORDER BY hour
     """).fetchall()
 
@@ -556,7 +558,7 @@ else:
 ### 5.1 Log Error Extraction
 
 ```bash
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 
 echo "=== ERRORS & WARNINGS (last 50) ==="
@@ -596,7 +598,7 @@ grep -iE "rate.?limit|timeout|connection|retry|429|418" "$LIVE_LOG" | tail -10
 
 ```bash
 # Extract full Python tracebacks
-LOG_DIR="/home/user/Documents/git/quantbox/logs/bot/vol_straddle"
+LOG_DIR="$(git rev-parse --show-toplevel)/logs/bot/vol_straddle"
 LIVE_LOG=$(ls -t "$LOG_DIR"/scalper_live_*.log 2>/dev/null | head -1)
 
 # Find traceback blocks (Traceback line + subsequent indented lines)
@@ -753,32 +755,27 @@ Is the fix SAFE (no capital risk)?
 ### 7.1 Safe Auto-Fixes (No Confirmation Needed)
 
 ```python
-# Fix 1: Clean colon from symbol fields in state
-import json
-from pathlib import Path
+# Fix 1: Clean colon from symbol fields in state.
+# STOP THE BOT FIRST: a running bot overwrites the file.
+# Use load/save_scalper_state: the file has a checksum, and a hand-edited file is
+# rejected at startup and replaced by an older backup.
+import shutil
 
-state_path = Path("data/state/scalper_state.json")
-state = json.loads(state_path.read_text())
+from quantbox.core.scalper_state import STATE_FILE, load_scalper_state, save_scalper_state
+
+state = load_scalper_state()
 fixed = []
-
 for key, pos in state.get("positions", {}).items():
     sym = pos.get("symbol", "")
     if ":" in sym:
-        clean_sym = sym.split(":")[0]
-        side = sym.split(":")[1] if ":" in sym else None
-        pos["symbol"] = clean_sym
-        if side and pos.get("position_side") is None:
-            pos["position_side"] = side
-        fixed.append(f"{key}: symbol '{sym}' → '{clean_sym}'")
+        pos["symbol"], side = sym.split(":", 1)
+        pos.setdefault("position_side", side)
+        fixed.append(f"{key}: symbol '{sym}' → '{pos['symbol']}'")
 
 if fixed:
-    # Backup first
-    import shutil
-    shutil.copy(state_path, state_path.with_suffix(".json.pre_fix_backup"))
-    state_path.write_text(json.dumps(state, indent=2))
-    print(f"Fixed {len(fixed)} symbol fields:")
-    for f in fixed:
-        print(f"  {f}")
+    shutil.copy(STATE_FILE, STATE_FILE.with_suffix(".json.pre_fix_backup"))
+    save_scalper_state(state)
+    print("\n".join(fixed))
 ```
 
 ### 7.2 Confirmed Fixes (Human Approval Required)
@@ -794,7 +791,7 @@ for oid in orphan_ids:
 
 # UNCOMMENT AFTER HUMAN APPROVAL:
 # for oid in orphan_ids:
-#     result = signed_get("/fapi/v1/algo/futures/cancelOrder", {"algoId": oid})
+#     result = AlgoApiClient(client).cancel_order(int(oid))  # quantbox/execution/algo_api.py
 #     print(f"  Cancelled {oid}: {result}")
 ```
 
@@ -821,7 +818,7 @@ PYTHONPATH=. python3 -m ruff check quantbox/ --fix
 ## Quick Run: Full Diagnostic One-Liner
 
 ```bash
-cd /home/user/Documents/git/quantbox && \
+cd "$(git rev-parse --show-toplevel)" && \
 echo "=== SESSION ===" && \
 tmux capture-pane -t quantbox -p 2>/dev/null | tail -10 && \
 echo "=== PROCESS ===" && \

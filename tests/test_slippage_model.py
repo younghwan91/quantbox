@@ -201,37 +201,3 @@ class TestSimulateWithTieredSlippage:
         sym_cost = get_symbol_slippage("ICXUSDT")
         expected_delta = sym_cost - COST_DIRECTIONAL  # 0.0008
         assert expected_delta == pytest.approx(cost_low_liq() - cost_high_liq())
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  VolStraddleConfig.slippage_mode validation
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestSlippageModeConfig:
-    def test_default_is_flat(self) -> None:
-        cfg = VolStraddleConfig()
-        assert cfg.slippage_mode == "flat"
-
-    def test_tiered_is_valid(self) -> None:
-        cfg = VolStraddleConfig(slippage_mode="tiered")
-        assert cfg.slippage_mode == "tiered"
-
-    def test_conservative_is_valid(self) -> None:
-        cfg = VolStraddleConfig(slippage_mode="conservative")
-        assert cfg.slippage_mode == "conservative"
-
-    def test_invalid_mode_raises(self) -> None:
-        """Config must reject unknown slippage_mode values."""
-        with pytest.raises(Exception):  # pydantic ValidationError
-            VolStraddleConfig(slippage_mode="invalid")
-
-    def test_another_invalid_mode_raises(self) -> None:
-        with pytest.raises(Exception):
-            VolStraddleConfig(slippage_mode="FLAT")  # case-sensitive
-
-    def test_round_trip_cost_unchanged_by_slippage_mode(self) -> None:
-        """round_trip_cost property is fee+slippage only; mode doesn't affect it."""
-        cfg_flat = VolStraddleConfig(slippage_mode="flat")
-        cfg_tiered = VolStraddleConfig(slippage_mode="tiered")
-        assert cfg_flat.round_trip_cost == pytest.approx(cfg_tiered.round_trip_cost)

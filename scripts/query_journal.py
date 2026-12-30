@@ -21,6 +21,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from quantbox.core.strategy_names import STRATEGY_TYPES  # noqa: E402
+
 
 def _connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
@@ -171,7 +173,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Query trade journal")
     parser.add_argument("--db", default="data/journal.sqlite")
     parser.add_argument("--symbol", help="Filter by symbol")
-    parser.add_argument("--strategy", choices=["vr_directional", "vr_straddle", "ma_cluster"], help="Filter by strategy")
+    parser.add_argument("--strategy", choices=sorted(STRATEGY_TYPES), help="Filter by strategy")
     parser.add_argument("--session", choices=["live", "paper"], help="Filter by session")
     parser.add_argument("--days", type=int, help="Last N days only")
     parser.add_argument("--by-symbol", action="store_true", help="Rank by symbol")

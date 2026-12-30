@@ -122,6 +122,12 @@ class MarketData:
             data[sym] = {k: (npz[k] if k == "timestamps" else npz[k].astype(np.float64)) for k in npz.files}
 
         cls._align(data)
+        gaps = cls._contiguity_report(data)
+        if gaps:
+            logger.warning(
+                f"내부 결측이 있는 심볼 {len(gaps)}개: {gaps} — 결측 이후 봉은 다른 심볼과 시각이 어긋난다. "
+                "BTC 게이트·슬롯 경합 결과를 믿기 전에 캐시를 다시 받을 것."
+            )
         return cls(data=data, source=root)
 
     @staticmethod

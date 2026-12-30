@@ -17,7 +17,7 @@ QuantBox 환경변수 설정 — pydantic-settings 기반 검증.
 
 from functools import lru_cache
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -46,6 +46,7 @@ class QuantBoxSettings(BaseSettings):
         n_coins: 유니버스 코인 수.
         paper_balance: 페이퍼 트레이딩 가상 잔고.
         discord_webhook_url: Discord 웹훅 URL.
+        discord_allowed_user_ids: 봇 명령을 내릴 수 있는 Discord 사용자 ID (쉼표 구분).
     """
 
     model_config = SettingsConfigDict(
@@ -124,10 +125,24 @@ class QuantBoxSettings(BaseSettings):
     discord_webhook_url: str | None = None
     discord_bot_token: str | None = None
     discord_channel_id: int | None = None
+    discord_allowed_user_ids: str = ""  # 명령 허용 사용자 ID, 쉼표 구분
 
     # ── 상태 파일 백업 ──
     state_remote_backup_dir: str | None = None  # 원격/2차 백업 경로 (e.g. /mnt/nas/quantbox)
     state_max_log_age_days: int = 30  # 로그 로테이션: N일 이상 된 로그 파일 삭제
+
+    @property
+    def discord_allowed_users(self) -> frozenset[int]:
+        """`discord_allowed_user_ids` 를 사용자 ID 집합으로 변환한다."""
+        return frozenset(int(x) for x in self.discord_allowed_user_ids.split(",") if x.strip())
+
+    @field_validator("discord_allowed_user_ids")
+    @classmethod
+    def _check_allowed_user_ids(cls, value: str) -> str:
+        """오타가 난 허용 목록이 '제한 없음'으로 바뀌지 않도록 시작 시 거부한다."""
+        if value.strip() and not all(x.strip().isdecimal() for x in value.split(",")):
+            raise ValueError("DISCORD_ALLOWED_USER_IDS 는 쉼표로 구분한 숫자 ID 여야 합니다.")
+        return value
 
     @model_validator(mode="after")
     def _resolve_api_secret(self) -> "QuantBoxSettings":

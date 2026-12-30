@@ -5,11 +5,14 @@ All external I/O (Binance client, cache) is mocked.
 
 from __future__ import annotations
 
+import importlib
+import time
 from datetime import datetime
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+from binance.enums import HistoricalKlinesType
 
 from quantbox.data.downloader import DataDownloader, create_downloader
 
@@ -56,11 +59,14 @@ def _make_klines(n: int, interval_ms: int = 60_000, start_ms: int = 1_600_000_00
 def _make_downloader(rate_limit: float = 0.0, cache=None) -> DataDownloader:
     client = MagicMock()
     config = _make_config(rate_limit)
-    return DataDownloader(client, config, cache)
+    dl = DataDownloader(client, config, cache)
+    dl.retry_wait_s = 0.0
+    return dl
 
 
 START = datetime(2024, 1, 1)
 END = datetime(2024, 1, 2)
+START_MS = int(START.timestamp() * 1000)
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  init & factory
@@ -208,6 +214,39 @@ class TestDownloadKlines:
         df = dl.download_klines("BTCUSDT", "15m", START, END)
         assert df is None
 
+    def test_requests_futures_klines(self):
+        """라이브러리 기본값은 현물이다. 선물 봉을 명시해서 받아야 한다."""
+        dl = _make_downloader()
+        dl.client.get_historical_klines.side_effect = [_make_klines(3), []]
+        dl.download_klines("BTCUSDT", "1m", START, END)
+        assert dl.client.get_historical_klines.call_args.kwargs["klines_type"] is HistoricalKlinesType.FUTURES
+
+    def test_failed_batch_never_leaves_a_hole_in_the_cache(self):
+        cache = MagicMock()
+        cache.get.return_value = None
+        dl = _make_downloader(cache=cache)
+        dl.client.get_historical_klines.side_effect = [_make_klines(3, start_ms=START_MS)] + [Exception("down")] * 3
+        assert dl.download_klines("BTCUSDT", "1m", START, END) is None
+        cache.put.assert_not_called()
+
+    def test_transient_failure_is_retried(self):
+        dl = _make_downloader()
+        dl.client.get_historical_klines.side_effect = [Exception("blip"), _make_klines(3, start_ms=START_MS), []]
+        assert len(dl.download_klines("BTCUSDT", "1m", START, END)) == 3
+
+    def test_open_candle_is_dropped(self):
+        dl = _make_downloader()
+        now_ms = int(time.time() * 1000)
+        klines = _make_klines(3, 60_000, start_ms=now_ms - 150_000)  # 마지막 봉은 아직 열려 있다
+        dl.client.get_historical_klines.side_effect = [klines, []]
+        start = datetime.fromtimestamp((now_ms - 150_000) / 1000)
+        assert len(dl.download_klines("BTCUSDT", "1m", start, datetime.now())) == 2
+
+    def test_symbol_listed_after_the_start_is_not_lost(self):
+        dl = _make_downloader()
+        dl.client.get_historical_klines.side_effect = [[], _make_klines(3, start_ms=START_MS), []]
+        assert len(dl.download_klines("BTCUSDT", "1m", START, END)) == 3
+
     def test_numeric_columns_are_float(self):
         """All OHLCV columns should be float after conversion."""
         dl = _make_downloader()
@@ -316,3 +355,18 @@ class TestGetLatestPrices:
         assert "AAVEUSDT" in prices
         assert "FAILUSDT" not in prices
         assert "ETHUSDT" in prices
+
+
+@pytest.mark.parametrize(
+    ("module", "args"),
+    [("scripts.download_extended_data", ()), ("scripts.download_mtf_data", ("4h",))],
+)
+def test_download_scripts_use_the_futures_downloader(module, args):
+    """두 스크립트는 예전에 자체 루프로 현물 봉을 받고 실패 구간을 건너뛰었다."""
+    download = importlib.import_module(module).download_symbol_chunked
+    client = MagicMock()
+    client.get_historical_klines.side_effect = [_make_klines(3, start_ms=START_MS), []] + [[]] * 200
+    df = download(client, "BTCUSDT", *args, START, END)
+    assert len(df) == 3
+    assert "Taker Buy Base" in df.columns
+    assert client.get_historical_klines.call_args.kwargs["klines_type"] is HistoricalKlinesType.FUTURES

@@ -526,8 +526,7 @@ class VolStraddleStrategy:
                 f"TF=4h {'LONG' if sig == 1 else 'SHORT'} "
                 f"spread={spread:.2f}% duration={dur} "
                 f"mom={mom_val:.6f} CW={cw_score}/3 ({cw_mult:.2f}x) "
-                f"SL={cfg.ma_cluster_sl * 100:.0f}% TP={cfg.ma_cluster_tp * 100:.0f}% "
-                f"leverage={cfg.ma_cluster_leverage:.0f}x"
+                f"SL={cfg.ma_cluster_sl * 100:.0f}% TP={cfg.ma_cluster_tp * 100:.0f}%"
             )
         return sig
 
@@ -860,10 +859,13 @@ class VolStraddleStrategy:
             peak_gain = best_gain
             pos["peak_gain"] = peak_gain
 
-        trail_active = pos.get("trail_active", False)
+        # 트레일을 끈 전략은 클라이언트 트레일도 돌리지 않는다. 서버 트레일이 없다고 여기서
+        # 대신 청산하면 플래그를 따르는 백테스트(sim_core)와 라이브가 갈라진다.
+        trail_enabled = self.config.is_trail_enabled(strategy_type)
+        trail_active = trail_enabled and pos.get("trail_active", False)
 
         # Activate trailing stop when peak gain reaches threshold
-        if not trail_active and peak_gain >= trail_activate:
+        if trail_enabled and not trail_active and peak_gain >= trail_activate:
             trail_active = True
             pos["trail_active"] = True
             logger.info(

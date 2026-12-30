@@ -1,6 +1,7 @@
 """Quick Binance account status check via API."""
 from binance.client import Client
 from quantbox.core.settings import QuantBoxSettings
+from quantbox.execution.algo_api import AlgoApiClient
 
 s = QuantBoxSettings()
 c = Client(s.binance_api_key, s.binance_api_secret)
@@ -24,24 +25,17 @@ for p in positions:
         lev = p.get('leverage', '?')
         print(f"{p['symbol']} | {side} | Amt={amt} | Entry=${entry} | Mark=${mark:.4f} | uPnL=${upnl:.2f} ({pct:+.2f}%) | {lev}x")
 
-# Open algo orders (SL/TP)
-try:
-    import requests, time, hashlib, hmac
-    from urllib.parse import urlencode
-    base = 'https://fapi.binance.com'
-    ts = int(time.time() * 1000)
-    params = {'timestamp': ts}
-    qs = urlencode(params)
-    sig = hmac.new(s.binance_api_secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
-    headers = {'X-MBX-APIKEY': s.binance_api_key}
-    r = requests.get(f'{base}/fapi/v1/openOrders?{qs}&signature={sig}', headers=headers)
-    orders = r.json()
-    print(f"\nOpen orders: {len(orders)}")
-    for o in orders:
-        print(f"  {o['symbol']} {o['side']} {o['type']} qty={o['origQty']} stop={o.get('stopPrice','N/A')} status={o['status']}")
-except Exception as e:
-    # Fallback to python-binance
-    orders = c.futures_get_open_orders()
-    print(f"\nOpen orders: {len(orders)}")
-    for o in orders:
-        print(f"  {o['symbol']} {o['side']} {o['type']} qty={o['origQty']} stop={o.get('stopPrice','N/A')} status={o['status']}")
+# SL/TP/트레일은 Algo API 주문이라 일반 미체결 목록에는 나오지 않는다.
+algo = AlgoApiClient(c).list_open_orders()
+algo = algo.get("orders", []) if isinstance(algo, dict) else algo
+print(f"\nOpen algo orders (SL/TP/trail): {len(algo)}")
+for o in algo:
+    print(
+        f"  {o.get('symbol')} {o.get('side')} {o.get('positionSide', '')} {o.get('orderType')} "
+        f"qty={o.get('quantity')} trigger={o.get('triggerPrice', 'N/A')} status={o.get('algoStatus')}"
+    )
+
+orders = c.futures_get_open_orders()
+print(f"\nOpen regular orders: {len(orders)}")
+for o in orders:
+    print(f"  {o['symbol']} {o['side']} {o['type']} qty={o['origQty']} price={o.get('price', 'N/A')} status={o['status']}")

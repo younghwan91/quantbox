@@ -18,12 +18,12 @@ There are 2 backtest engines in QuantBox. Choose correctly and never reimplement
 ```
 What strategy are you backtesting?
 
-├─ VolStraddle (VR Squeeze, straddle pairs)?
+├─ VolStraddle (VR Directional, MA Cluster, Donchian)?
 │  └─ MUST USE: TradeEventSim (quantbox/backtest/trade_sim.py)
 │     • Intra-bar SL/TP resolution (high/low)
 │     • Slot contention (portfolio_sim)
 │     • Production metrics (PF, Calmar, EV)
-│     • Cost model: 0.0008 round-trip per leg
+│     • Cost model: `cfg.round_trip_cost`
 │     • ✓ Canonical baseline for VR Squeeze
 │
 ├─ RubberBand (directional fade, single-leg)?
@@ -41,11 +41,21 @@ What strategy are you backtesting?
 
 ### ✓ CORRECT: Import from Trade Sim
 ```python
-from quantbox.backtest.trade_sim import collect_trades, portfolio_sim, compute_metrics
+# MA Cluster: live entry function, exits checked on 15m bars
+from quantbox.backtest.sim_core import run_ma_cluster_live_fine_exits
+from quantbox.backtest.trade_sim import compute_metrics, portfolio_sim
+from quantbox.research.harness import MarketData
+from quantbox.strategy.vol_straddle.config import VolStraddleConfig
 
-trades = collect_trades(symbol, klines, signals, params)
-pf, ev, calmar = portfolio_sim(trades, slot_limit=10)
+cfg = VolStraddleConfig()
+data = MarketData.load(cfg.symbol_whitelist).data  # reads data/cache_extended
+trades, directions = run_ma_cluster_live_fine_exits(data, return_directions=True)
+pnl = portfolio_sim(trades, cfg.max_concurrent, directions=directions, dir_diversity=True)
+years = max(len(d["close"]) for d in data.values()) / (4 * 24 * 365)
+print(compute_metrics(pnl, years, portfolio_size=cfg.max_concurrent))
 ```
+
+For VR Directional use `collect_trades(cfg_dict, data_15m, data_1h, data_4h, "D_mom8", tf_group=G_4TF)`; its docstring lists the config keys and the precomputed arrays it needs.
 
 ### ✗ WRONG: Reimplement
 ```python
@@ -61,13 +71,13 @@ def my_collect_trades(symbol, klines, signals):
 
 ## Why Never Reimplement
 
-The `trade_sim.py` file contains 23 years of incident-driven refinement:
+The `trade_sim.py` file contains incident-driven refinement:
 - **Momentum=0 handling** (r53): Trades expire on direction change
 - **Squeeze counter reset** (r50): Resets when volatility crosses threshold
 - **Dedup order** (trade_sim.py:180-195): Filters duplicate SL triggers
 - **Intra-bar SL/TP** (trade_sim.py:142-165): High/low prices, not close only
 - **Slot contention** (trade_sim.py:510-540): Portfolio-level slot limits
-- **Cost model parity** (trade_sim.py:70-79): Matches live execution (0.0008 per leg)
+- **Cost model**: read from `cfg.round_trip_cost`
 
 **If you reimplement any of these, you WILL diverge from backtest results.**
 
@@ -75,28 +85,15 @@ Reference: `quantbox/backtest/trade_sim.py` docstring (lines 1-26)
 
 ## Cost Model Verification
 
-```python
-from quantbox.backtest.trade_sim import COST_DIRECTIONAL, COST_STRADDLE
-
-# Verify before running backtest:
-assert COST_DIRECTIONAL == 0.0008, "Directional cost (2x entry+exit)"
-assert COST_STRADDLE == 0.0016, "Straddle cost (4x: long+short entry+exit)"
-
-# These must match VolStraddleConfig:
-from quantbox.strategy.vol_straddle.config import VolStraddleConfig
-cfg = VolStraddleConfig()
-assert cfg.round_trip_cost == 0.0008, "Config must match trade_sim"
-```
+The only source is the config: `VolStraddleConfig().round_trip_cost` = 2 × (`fee_rate` + `slippage_rate`). The simulators read it when `cost` is not given. Do not pass a literal.
 
 ## Pipeline Order (Checklist)
 
-When running a straddle backtest:
-1. ❏ Download real klines (no synthetic data)
-2. ❏ Generate signals (gen_vr_signal, gen_vr_dur_signal from vol_straddle/signals.py)
-3. ❏ Call `collect_trades(symbol, klines, signals, cost=COST_STRADDLE)`
-4. ❏ Call `portfolio_sim(trades, slot_limit=10)` (slot contention)
-5. ❏ Call `compute_metrics()` (PF, EV, Calmar, DD)
-6. ❏ Verify cost model: sum of trade costs ≈ PF * profit (cost impact visible)
+When running a backtest:
+1. ❏ Load real klines with `MarketData.load()` (no synthetic data; it warns about gaps)
+2. ❏ Collect trades with a function above; do not generate signals yourself
+3. ❏ `portfolio_sim(trades, cfg.max_concurrent, ...)` (slot contention)
+4. ❏ `compute_metrics(pnl, data_years, portfolio_size=...)`
 
 ## Testing Verification
 
@@ -111,8 +108,7 @@ If either fails, the cost model or trade logic has diverged.
 ## References
 - **Canonical engine**: `quantbox/backtest/trade_sim.py` (lines 1-26 docstring)
 - **Engine comparison**: ``quantbox/backtest/trade_sim.py` (engine docstrings)
-- **Cost model**: `trade_sim.py:70-79` (COST_DIRECTIONAL, COST_STRADDLE)
-- **Tests**: `tests/test_trade_sim.py`, `tests/test_pbt_vol_straddle.py`
+- **Tests**: `tests/test_trade_sim.py`, `tests/test_fine_exit_mechanics.py`
 
 ## When to Use This Skill
 

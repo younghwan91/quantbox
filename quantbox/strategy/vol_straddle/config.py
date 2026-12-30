@@ -130,7 +130,6 @@ class VolStraddleConfig(BaseSettings):
     # 겹치지 않는다. 스프레드 실측(중앙 2.42bp)에 기반한 모델값은 왕복 3.2bp이나, 모델을 근거로
     # 비용 가정을 낮추지 않는다(보수성 유지). 라이브 재개 후 실측되면 그때 정정한다.
     slippage_rate: float = 0.0002  # 0.02% slippage — modeled, deliberately not relaxed
-    slippage_mode: str = "flat"  # flat | tiered | conservative
 
     # ── Funding Cost (G3 parity fix) ──
     # Binance charges funding every 8h on open positions.
@@ -228,7 +227,6 @@ class VolStraddleConfig(BaseSettings):
     # Live only — backtest uses all historical periods including bear markets.
     btc_long_filter_enabled: bool = True
     btc_long_ma_period: int = 50  # 50 bars × 15m = 12.5h trend MA
-    btc_long_ma_interval: str = "15m"  # timeframe for MA computation (must match cycle interval)
 
     # ── Symbol Selection ──
     # Source of truth for the production universe (60 symbols, r53 validated).
@@ -419,14 +417,6 @@ class VolStraddleConfig(BaseSettings):
         0.12  # 12% of account balance (2026-04-19: 5→12% for quarter-Kelly risk=6%/trade; 2 SL triggers)
     )
 
-    # ── Entry Retry / SL Cancel (shared execution params) ──
-    entry_retry_count: int = 2  # VS_ENTRY_RETRY_COUNT: max retries for entry
-    entry_retry_delay_s: float = 2.0  # VS_ENTRY_RETRY_DELAY_S: delay between entry retries (s)
-    rollback_retry_count: int = 2  # VS_ROLLBACK_RETRY_COUNT: max retries for rollback _close_position()
-    rollback_retry_delay_s: float = 2.0  # VS_ROLLBACK_RETRY_DELAY_S: delay between rollback retries (s)
-    sl_cancel_retry_count: int = 2  # VS_SL_CANCEL_RETRY_COUNT: max retries for own SL cancel on TP fill
-    sl_cancel_retry_delay_s: float = 1.0  # VS_SL_CANCEL_RETRY_DELAY_S: delay between SL cancel retries (s)
-
     @model_validator(mode="after")
     def _validate_safety_constraints(self) -> "VolStraddleConfig":
         """Validate logical constraints between config parameters.
@@ -509,8 +499,6 @@ class VolStraddleConfig(BaseSettings):
                 )
         if self.fee_rate < 0:
             errors.append(f"fee_rate must be non-negative, got {self.fee_rate}")
-        if self.slippage_mode not in ("flat", "tiered", "conservative"):
-            errors.append(f"slippage_mode must be 'flat', 'tiered', or 'conservative', got {self.slippage_mode!r}")
         if self.max_exposure_multiplier < self.base_leverage:
             errors.append(
                 f"max_exposure_multiplier must be >= base_leverage, "

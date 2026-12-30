@@ -113,7 +113,7 @@ class PositionMixin:
         notional = per_slot_capital * leverage
         logger.info(
             f"[{symbol}] {strategy_type}: risk-based leverage={leverage:.1f}x "
-            f"(risk={vs.risk_per_trade * 100:.0f}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
+            f"(risk={vs.risk_per_trade * 100:g}% × N={vs.max_concurrent} / SL={sl_pct * 100:.1f}%)"
         )
 
         # ── R34 CW-Tier Conviction Sizing (VR only) ──
@@ -476,6 +476,9 @@ class PositionMixin:
             cost = fill_qty * fill_price * self.vs_config.cost_per_side
             self._paper_balance -= cost
 
+        # 사이클 끝까지 미루면 그 사이 죽었을 때 거래소에만 있는 포지션이 된다.
+        self._save_state()
+
         # Print + log entry
         _side_str = "LONG" if signal == 1 else "SHORT"
         print(
@@ -570,6 +573,10 @@ class PositionMixin:
         Returns:
             True if position was opened.
         """
+        if any(o["symbol"] == symbol for o in self._unresolved_orders):
+            logger.warning(f"[{symbol}] Entry skipped — an earlier order is still unresolved")
+            return False
+
         sizing = self._calculate_sizing(symbol, signal, close_prices, balance)
         if sizing is None:
             return False
@@ -1033,6 +1040,15 @@ class PositionMixin:
                     }
                 )
             self._save_state()
+            # -2022 는 "포지션 없음"만 뜻하지 않는다 (남은 수량보다 큰 청산 주문도 거절된다).
+            # 규칙 #9: 거래소 잔량이 0 인지 확인한다.
+            self._force_close_residual(
+                api_symbol,
+                close_side=side,
+                pos_side=pos_side,
+                context="NO_POSITION residual",
+                reduce_only=(pos_side is None),
+            )
             return True
 
         if result is None:
@@ -1139,6 +1155,13 @@ class PositionMixin:
                     current_price,
                 )
 
+            if not pos.get("_close_failed_alerted"):
+                pos["_close_failed_alerted"] = True
+                sl_note = "서버 SL 유지" if pos.get("server_sl_order_id") else "⚠️ 서버 SL 없음"
+                self.discord.send(
+                    content=f"🚨 **[{symbol}] 청산 실패** ({reason}) — {sl_note}. 매 사이클 다시 시도합니다."
+                )
+
             return False
 
         # ── Successful close — NOW remove from state ──
@@ -1168,6 +1191,8 @@ class PositionMixin:
 
         self._trade_history.append(trade)
         self._journal.record(trade)
+        # 저널에 쓴 청산은 바로 state 에서도 지운다. 안 그러면 재시작 후 ghost 로 한 번 더 기록된다.
+        self._save_state()
 
         # v12.0: Exit diagnostic to JSONL
         _diag_logger.log_exit(self._cycle_count, datetime.now(timezone.utc).isoformat(), trade)
@@ -1284,13 +1309,17 @@ class PositionMixin:
                         f"[{api_symbol}] {context} — {residual} {api_symbol} "
                         f"{pos_side} still on exchange. Force-closing."
                     )
-                    self._place_order(
+                    closed = self._place_order(
                         api_symbol,
                         close_side,
                         residual,
                         reduce_only=reduce_only,
                         position_side=pos_side,
                     )
+                    if closed is None:
+                        self.discord.send(
+                            content=f"🚨 **[{api_symbol}] 잔량 {residual} 청산 실패** ({context}) — SL 이 없습니다. 거래소를 확인해 주세요."
+                        )
         except Exception as _e:
             logger.error(f"[{api_symbol}] {context} check failed: {_e}")
 

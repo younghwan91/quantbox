@@ -87,13 +87,13 @@ def _tick(strategy, pos_key, close, *, high=None, low=None):
 
 @pytest.fixture
 def strategy():
-    cfg = VolStraddleConfig(trail_server_native=False)
+    cfg = VolStraddleConfig(trail_server_native=False, ma_cluster_trail_enabled=True)
     return VolStraddleStrategy(config=cfg)
 
 
 @pytest.fixture
 def cfg():
-    return VolStraddleConfig(trail_server_native=False)
+    return VolStraddleConfig(trail_server_native=False, ma_cluster_trail_enabled=True)
 
 
 # ══════════════════════════════════════════════════════════

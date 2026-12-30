@@ -16,6 +16,7 @@ Usage example::
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Literal, NewType
 
@@ -75,6 +76,23 @@ SignalValue = Literal[-1, 0, 1]
 # Incident #4 (2026-03-08, compound key → API -1022) and Rule #7 (Binance's
 # US/UK cancel-spelling split) are the reasons these exist; both are now
 # covered by that package's own tests (test_execution_utils.py).
+
+
+def floor_to_step(quantity: float, step_size: float, precision: int) -> float:
+    """수량을 step_size 배수로 내림한다.
+
+    단순 ``floor(q / step)`` 은 0.3 / 0.1 = 2.9999999999999996 처럼 이미 유효한 수량을
+    한 스텝 깎는다. SL 수량이 깎이면 체결 뒤 남은 수량이 보호 없이 방치된다.
+
+    Args:
+        quantity: 원래 수량.
+        step_size: LOT_SIZE 필터의 stepSize (> 0).
+        precision: 결과의 소수점 자릿수.
+    """
+    steps = quantity / step_size
+    nearest = round(steps)
+    n = nearest if math.isclose(steps, nearest, rel_tol=1e-9, abs_tol=1e-9) else math.floor(steps)
+    return round(n * step_size, precision)
 
 
 def calc_upnl_pct(entry: float, current: float, signal: int) -> float:

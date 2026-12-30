@@ -10,9 +10,9 @@
 ```
 신호 감지 ──→ 게이트 통과? ──→ 포지션 진입 ──→ 청산
    │                │
-   ├─ D_mom8 (활성):      15m·30m·1h·4h VR squeeze + momentum → LONG or SHORT (30x)
-   ├─ MA Cluster (활성):  4h SMA(20/50/100/200) 집중 + breakout → LONG or SHORT (21x)
-   ├─ Donchian (기본 OFF): 4h 50-bar 채널 돌파 + 거래량 2.5× → LONG or SHORT (15x)
+   ├─ D_mom8 (활성):      15m·30m·1h·4h VR squeeze + momentum → LONG or SHORT (5x)
+   ├─ MA Cluster (활성):  4h SMA(20/50/100/200) 집중 + breakout → LONG or SHORT (2.5x)
+   ├─ Donchian (기본 OFF): 4h 50-bar 채널 돌파 + 거래량 2.5× → LONG or SHORT (3.33x)
    └─ S_d8 Straddle:      비활성 (legacy alias → vr_directional)
 ```
 
@@ -49,7 +49,7 @@
 |---|----|----|-----|
 | 2,868 | 62.6% | 1.971 | +39 bp |
 
-**L/N = 3.0** (`base_leverage=30.0` / `max_concurrent=10`) → 잔고 $1,000 기준 슬롯당 notional $3,000
+**레버리지 5x** (SL 1.0% 기준, [사이징 공식](#사이징-공식) 참조) → 잔고 $1,000 기준 슬롯당 notional $500 × 확신도 배수
 
 ---
 
@@ -71,11 +71,11 @@
 | 조건 | 기준 |
 |------|------|
 | 🔴 Hard SL | 진입가 ±**2.0%** (`ma_cluster_sl=0.02`) |
-| 🟡 Trail Stop | 고점 대비 **0.5%** 하락 (`ma_cluster_trail_distance=0.005`, 활성화: +**1.0%** `ma_cluster_trail_activate=0.01`) |
+| ⚪ Trail Stop | **사용 안 함** (`ma_cluster_trail_enabled=False`). 켜면 고점 대비 0.5% 하락, +1.0%부터 활성화 |
 | 🟢 Hard TP | ±**8.0%** (`ma_cluster_tp=0.08`, safety cap) |
-| ⏱ Max Hold | **6 bars** (4h 기준 **24h**, `ma_cluster_max_hold_4h=6`) |
+| ⏱ Max Hold | **24 bars** (4h 기준 **96h**, `ma_cluster_max_hold_4h=24`) |
 
-**L/N = 2.1** (`ma_cluster_leverage=21.0` / 10 slots) · BTC 4h MA50 게이트 적용 (`ma_cluster_btc_gate_enabled=True`)
+**레버리지 2.5x** (SL 2.0% 기준) · BTC 4h MA50 게이트 적용 (`ma_cluster_btc_gate_enabled=True`)
 
 ---
 
@@ -90,7 +90,7 @@
 | 상태 | `donchian_enabled = False` (기본 비활성 — 실거래 검증 전까지 보류) |
 | 진입 조건 | 4h 전용 · 50-bar 채널 ±**2.0%** 돌파 (`donchian_breakout_pct=0.02`) + 거래량 > **2.5×** SMA(20) (`donchian_cooldown_bars=3`) |
 | 청산 조건 | Hard SL ±**1.5%** · Trail +**2.0%** / **0.8%** · Hard TP ±**20%** · Max Hold **24 bars** (4h 기준 **96h**) |
-| 레버리지 / 게이트 | **15x** (`L/N = 1.5`, provisional) · BTC 4h MA50 게이트 적용 (`donchian_btc_gate_enabled=True`) |
+| 레버리지 / 게이트 | **3.33x** (SL 1.5% 기준) · BTC 4h MA50 게이트 적용 (`donchian_btc_gate_enabled=True`) |
 
 ---
 
@@ -110,38 +110,38 @@
 |---|------|------|---------|
 | **G4** | Dir Diversity | 동일 방향 포지션 ≥ **5**개 (`max_same_direction=5`)면 차단 | 방향 쏠림 방지 |
 | **G5** | TBR z-score | Taker Buy 비율 z-score < 0.5 (`f5_tbr_enabled=False`, 현재 **OFF**) | 수동 호가 압박 없는 진입 |
-| **G6** | BTC Trend Gate | `D_mom8`: BTC < 15m MA50 (12.5h) / `MA Cluster`·`Donchian`: BTC < 4h MA50 (200h) 시 **LONG** 차단 | 약세장 롱 필터 |
+| **G6** | BTC Trend Gate | 모든 전략: BTC < 15m MA50 (12.5h) 시 **LONG** 차단. `MA Cluster`·`Donchian`은 BTC < 4h MA50 (200h)일 때도 차단 | 약세장 롱 필터 |
 
 ### 포지션 사이징 조절
 
 | # | 이름 | 조건 | 효과 |
 |---|------|------|------|
-| **G3** | SoftTight DD Scale | HWM 대비 DD가 **1.5% / 3.0% / 5.0%** 도달 시 (`soft_eq_dd1/2/3`) | 슬롯당 자본 **80% / 60% / 40%**로 축소 |
+| **G3** | SoftTight DD Scale | HWM 대비 DD가 **5% / 10% / 15%** 도달 시 (`soft_eq_dd1/2/3`) | 슬롯당 자본 **80% / 60% / 40%**로 축소 |
 
 ### 세션 중단 트리거
 
 | # | 이름 | 조건 | 효과 |
 |---|------|------|------|
-| **G1** | 일일 손실 한도 | 하루 손실 > 잔고 **5%** (`daily_loss_limit_pct=0.05`) | 당일 신규 진입 차단 |
-| **G2** | 세션 DD Halt | HWM 대비 낙폭 > **15%** (`max_drawdown_pct=0.15`) | 봇 완전 중단 |
+| **G1** | 일일 손실 한도 | 하루 손실 > 잔고 **12%** (`daily_loss_limit_pct=0.12`) | 당일 신규 진입 차단 |
+| **G2** | 세션 DD Halt | HWM 대비 낙폭 > **25%** (`max_drawdown_pct=0.25`) | 손실 포지션 청산·신규 진입 차단. 수익 포지션은 유지하고, 낙폭이 한도 아래로 돌아오면 자동 재개 |
 
 ---
 
 ## 사이징 공식
 
 ```
-슬롯당 자본 = 잔고 / 10
-Notional  = 슬롯당 자본 × leverage
+슬롯당 자본 = 잔고 / max_concurrent(10)
+레버리지    = risk_per_trade(0.005) × max_concurrent(10) / SL    ← SL 1회 손실 = 잔고의 0.5%
+Notional    = 슬롯당 자본 × 레버리지 × 확신도 배수
 
-VR Directional (D_mom8): leverage = 30x → Notional = 잔고/10 × 30  (L/N = 3.0)
-MA Cluster:              leverage = 21x → Notional = 잔고/10 × 21  (L/N = 2.1)
-Donchian (비활성):       leverage = 15x → Notional = 잔고/10 × 15  (L/N = 1.5)
+VR Directional (SL 1.0%): 5x    → 확신도 배수 전 Notional = 잔고 × 0.5
+MA Cluster     (SL 2.0%): 2.5x  → 잔고 × 0.25
+Donchian       (SL 1.5%): 3.33x → 잔고 × 0.33 (비활성, 확신도 배수 없음)
 
-예) 잔고 $1,000 기준:
-  D_mom8 슬롯 1개: 마진 $100, Notional $3,000
-  MA Cluster 슬롯 1개: 마진 $100, Notional $2,100
-  10슬롯 전부 열면: 총 마진 = 잔고 (100% 사용)
+예) 잔고 $1,000: VR 슬롯 1개 $500, MA Cluster 슬롯 1개 $250 (확신도 배수 전)
 ```
+
+구현은 `quantbox/execution/sizing.py`의 `risk_based_leverage()`입니다. `base_leverage`, `ma_cluster_leverage`, `donchian_leverage`는 주문 크기를 정하지 않습니다.
 
 > SoftTight 발동 시: `슬롯당 자본 × scale (0.8 / 0.6 / 0.4)`
 
@@ -154,7 +154,7 @@ Donchian (비활성):       leverage = 15x → Notional = 잔고/10 × 15  (L/N 
 | **2026-03-13** | **d_trail_activate 0.5%→1.0%** (r69, commit `a061e07`) | OOS 2023/24/25 PF +38%/+23%/+40% |
 | 2026-03-13 | TBR gate 재검증 (r71) | trail=1.0% 환경에서도 OFF 유지 (2024/25 악화 확인) |
 | **2026-03-22** | **naming unification & r106+** | `vr_squeeze`/`straddle` → `vr_directional` 통합, `D_mom8` trail `1.5% / 0.5%`, `MA Cluster` trail `1.0% / 0.5%` |
-| **현행 코드** | **`VolStraddleConfig` 기준 동기화** | `30m` TF 활성, `S_d8` 비활성, `Donchian (DC_vol50)` 추가(기본 OFF), `max_same_direction=5`, `max_drawdown_pct=15%` |
+| **현행 코드** | **`VolStraddleConfig` 기준 동기화** | `30m` TF 활성, `S_d8` 비활성, `Donchian (DC_vol50)` 추가(기본 OFF), `max_same_direction=5` |
 
 ---
 
@@ -174,19 +174,19 @@ Donchian (비활성):       leverage = 15x → Notional = 잔고/10 × 15  (L/N 
 | 멤버 | 종류 | 목적 |
 |------|------|------|
 | `n_active` | property | 활성 포지션 수 |
-| `config` | property | 전략 설정 객체 |
-| `on_bar()` | method | 바 클로즈 시 신호 처리 |
-| `update_position()` | method | 포지션 상태 업데이트 |
-| `update_market_data()` | method | 15m 시장 데이터 갱신 |
-| `update_htf_data()` | method | 고타임프레임(1h/4h) 데이터 갱신 |
-| `open_position()` | method | 포지션 오픈 |
-| `close_position()` | method | 포지션 청산 |
-| `get_positions()` | method | 전체 포지션 조회 |
-| `get_position()` | method | 단일 포지션 조회 |
+| `active_positions` | property | 보유 포지션 (`{포지션 키: 상태}`) |
+| `update_market_data()` | method | 15m 거래량·고가·저가 갱신 |
+| `update_htf_data()` | method | 4h 데이터 갱신 |
+| `on_bar()` | method | 완성된 봉마다 신호 계산 |
+| `diagnose_bar()` | method | 신호가 난/안 난 이유 진단 (읽기 전용) |
 | `has_position()` | method | 포지션 보유 여부 |
-| `get_pnl()` | method | 미실현 PnL 조회 |
-| `to_state_dict()` | method | 상태 직렬화 (JSON) |
-| `from_state_dict()` | method | 상태 복원 (크래시 복구) |
+| `open_position()` | method | 포지션 기록 |
+| `close_position()` | method | 포지션 기록 제거 |
+| `update_position()` | method | 보유 포지션 갱신, 청산 사유 반환 |
+| `get_effective_stop_mult()` | method | 유효 손절 배수 |
+| `get_last_confidence()` | method | 마지막 신호의 확신도 |
+| `was_mtf_confirmed()` | method | 상위 시간봉 확인 여부 |
+| `get_last_atr_pct()` | method | 마지막 ATR 비율 |
 
 ### 사용 예시
 

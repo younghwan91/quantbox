@@ -13,6 +13,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import pandas as pd
+from binance.enums import HistoricalKlinesType
 from tqdm import tqdm
 
 from quantbox.core.config import Config
@@ -53,6 +54,8 @@ class DataDownloader:
 
         # Batch settings
         self.batch_limit = 1000  # Max klines per request
+        self.max_attempts = 3  # Tries per batch before giving up
+        self.retry_wait_s = 2.0
 
         logger.info("DataDownloader initialized")
 
@@ -140,7 +143,10 @@ class DataDownloader:
         self, symbol: str, interval: str, start: datetime, end: datetime, use_cache: bool = True
     ) -> Optional[pd.DataFrame]:
         """
-        Download kline data for a symbol.
+        Download USDT-M futures klines for a symbol.
+
+        Only closed candles are returned. If a batch keeps failing, the result is None and
+        nothing is cached: a series with a hole looks complete to every later reader.
 
         Args:
             symbol: Trading symbol
@@ -167,28 +173,20 @@ class DataDownloader:
         current_ms = start_ms
 
         while current_ms < end_ms:
-            try:
-                self._rate_limit_wait()
-
-                batch_end = min(current_ms + self.batch_limit * interval_ms, end_ms)
-
-                klines = self.client.get_historical_klines(
-                    symbol=symbol,
-                    interval=interval,
-                    start_str=str(current_ms),
-                    end_str=str(batch_end),
-                    limit=self.batch_limit,
-                )
-
-                if not klines:
-                    break
-
+            batch_end = min(current_ms + self.batch_limit * interval_ms, end_ms)
+            klines = self._fetch_batch(symbol, interval, current_ms, batch_end)
+            if klines is None:
+                return None
+            if klines:
                 all_klines.extend(klines)
                 current_ms = klines[-1][6] + 1  # Close time + 1ms
+            elif all_klines:
+                break
+            else:
+                current_ms = batch_end  # Not listed yet in this window
 
-            except Exception as e:
-                logger.error(f"Error downloading {symbol} at {current_ms}: {e}")
-                current_ms += interval_ms * self.batch_limit
+        now_ms = int(time.time() * 1000)
+        all_klines = [k for k in all_klines if k[6] < now_ms]
 
         if not all_klines:
             logger.warning(f"No data downloaded for {symbol}")
@@ -210,6 +208,25 @@ class DataDownloader:
 
         logger.info(f"Downloaded {len(df)} bars for {symbol}")
         return df
+
+    def _fetch_batch(self, symbol: str, interval: str, start_ms: int, end_ms: int) -> Optional[list]:
+        """Fetch one batch of futures klines. None when every attempt failed."""
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                self._rate_limit_wait()
+                return self.client.get_historical_klines(
+                    symbol=symbol,
+                    interval=interval,
+                    start_str=start_ms,
+                    end_str=end_ms,
+                    limit=self.batch_limit,
+                    klines_type=HistoricalKlinesType.FUTURES,  # The library default is SPOT
+                )
+            except Exception as e:
+                logger.error(f"Error downloading {symbol} at {start_ms} (try {attempt}/{self.max_attempts}): {e}")
+                if attempt < self.max_attempts:
+                    time.sleep(self.retry_wait_s)
+        return None
 
     def download_multiple(
         self,

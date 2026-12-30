@@ -72,6 +72,7 @@ def _make_vs_scalper(
 
     # Default get_balance → paper balance
     scalper.get_balance = MagicMock(return_value=balance)
+    scalper._balance_fetch_ok = True
     scalper._save_state = MagicMock()
 
     return scalper
@@ -1271,6 +1272,10 @@ class TestCloseEdgeCases:
         scalper.client.futures_create_order = MagicMock(
             return_value={"orderId": 9001, "avgPrice": "100.0", "executedQty": "30.0", "status": "FILLED"}
         )
+        scalper.client.futures_get_order = MagicMock(
+            return_value={"avgPrice": "100.0", "executedQty": "30.0", "status": "FILLED"}
+        )
+        scalper._chaser.client = scalper.client
         scalper.strategy.close_position = MagicMock(return_value=None)
         result = scalper._close_position("TESTUSDT:LONG", "max_hold", 100.0)
         assert result is False
